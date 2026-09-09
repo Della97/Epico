@@ -71,3 +71,4 @@ Epico.code-workspace
 # creates these next to the sources.
 __pycache__/
 *.pyc
+.superpowers/
