@@ -4,15 +4,17 @@ target/
 # Benchmark outputs
 bench/results/
 examples/*/bench/results/
+examples/fuse-split/data/
+examples/fuse-split-reverse/data/
 
 # Large raw datasets (keep extracted compact CSVs tracked instead)
 *.parquet
 
 # Rust build artifacts
 **/*.rs.bk
-
 # Logs and runtime output
 logs/
+log_poster/
 examples/*/logs/
 **/*.jsonl
 **/*.log
@@ -41,6 +43,7 @@ __pycache__/
 # Private design notes
 /della97/
 /CLAUDE.md
+publications/
 
 # Local agent skills
 /skills/

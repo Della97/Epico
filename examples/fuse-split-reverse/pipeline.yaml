@@ -1,0 +1,89 @@
+# Reverse migration. Both pairs share ash, so switching requires a split.
+# The same rate trace and payload format as fuse-split, with an independent seed.
+# From the repository root, generate the input once using
+# python3 examples/fuse-split/gen_data.py --seed 41 --out examples/fuse-split-reverse/data
+# Run with python3 bench/poster/run.py --workloads reverse --out logs/reverse
+# First 60 s: elm does most work on ordinary readings. Then maple does most
+# work on anomalous readings. No phase indicator is passed to the policies.
+
+package: epico:reverse@1.0.0
+
+nodes:
+  - name: local
+    host: 127.0.0.1
+    force_tcp: false
+
+types:
+  reading:
+    sensor_id: string
+    value:     f64
+    anomaly:   bool
+
+source:
+  kind: dataset
+  placement: local
+  pace: trace
+  rate: 24000
+  duration: 120
+  drop_policy: drain_trace
+  key_field: sensor_id
+  trace_file: ./data/rates.csv
+  payload_file: ./data/payloads.csv
+
+stages:
+  - name: ingest
+    placement: local
+    in:  reading
+    out: reading
+    src: ../fuse-split/stages/ingest.rs
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+  - name: maple
+    placement: local
+    in:  reading
+    out: reading
+    src: ./stages/maple.rs
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+  - name: ash
+    placement: local
+    in:  reading
+    out: reading
+    src: ./stages/ash.rs
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+  - name: elm
+    placement: local
+    in:  reading
+    out: reading
+    src: ./stages/elm.rs
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+  - name: sink
+    placement: local
+    in:  reading
+    out: reading
+    src: ../fuse-split/stages/sink.rs
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+edges:
+  - ingest -> maple
+  - maple -> ash
+  - ash -> elm
+  - elm -> sink
+
+fusible:
+  - maple -> ash
+  - ash -> elm
+
+deploy:
+  host: localhost
+  this_host: local
+
+  source_format: binary
+  event_format:  binary
+
+  edge_impl: spsc
+  spsc_ring_cap: 512
+
+  resource_sample_interval_ms: 0

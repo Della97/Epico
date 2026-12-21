@@ -97,7 +97,7 @@ def last_json_line(text):
 
 def run_agent(message, model, timeout_s, env):
     """`model` is the full opencode `provider/model` string."""
-    # One opencode session. Returns (final_text, tool_calls, error, session).
+    # Missing provider usage is distinct from a zero-cost step.
     cmd = ["opencode", "run", "--standalone", "--agent", "epico-fuse",
            "--model", model, "--format", "json", "--archived",
            "--title", "epico-fuse tick", message]
@@ -105,8 +105,9 @@ def run_agent(message, model, timeout_s, env):
         p = subprocess.run(cmd, cwd=HERE, env=env, capture_output=True,
                            text=True, timeout=timeout_s)
     except subprocess.TimeoutExpired:
-        return "", [], f"opencode timed out after {timeout_s}s", None
+        return "", [], f"opencode timed out after {timeout_s}s", None, []
     texts, tools, error, session = [], [], None, None
+    usage = []
     for raw in p.stdout.splitlines():
         try:
             ev = json.loads(raw)
@@ -114,6 +115,8 @@ def run_agent(message, model, timeout_s, env):
             continue
         session = ev.get("sessionID", session)
         part = ev.get("part") or {}
+        if part.get("type") == "step-finish" or ev.get("type") == "step_finish":
+            usage.append({k: part.get(k) for k in ("tokens", "cost")})
         if ev.get("type") == "error":
             error = (ev.get("error") or {}).get("message") or json.dumps(ev.get("error"))
         elif part.get("type") == "text" and part.get("text"):
@@ -128,7 +131,7 @@ def run_agent(message, model, timeout_s, env):
             })
     if p.returncode != 0 and not error:
         error = f"opencode exited {p.returncode}: {p.stderr.strip()[-500:]}"
-    return "\n".join(texts), tools, error, session
+    return "\n".join(texts), tools, error, session, usage
 
 
 def submitted_action_id(decision, tools):
@@ -156,6 +159,11 @@ def main():
                     help="opencode provider id; anything but unsloth uses `opencode auth login` credentials")
     ap.add_argument("--model", help="model id within the provider (unsloth default: the first it lists)")
     ap.add_argument("--period", type=float, default=10.0, help="seconds between ticks")
+    policy = ap.add_mutually_exclusive_group()
+    policy.add_argument("--capacity", dest="policy", action="store_const", const="capacity",
+                        help="run the frozen downstream capacity policy")
+    policy.add_argument("--symmetric", dest="policy", action="store_const", const="symmetric",
+                        help="also consider lending replicas to an upstream bottleneck")
     ap.add_argument("--history", type=int, default=5, help="past decisions shown to the agent")
     ap.add_argument("--agent-timeout", type=float, default=180.0)
     ap.add_argument("--result-timeout", type=float, default=60.0)
@@ -166,13 +174,13 @@ def main():
                     help="deny submit: the agent decides, nothing is actuated")
     args = ap.parse_args()
 
-    local = args.provider == "unsloth"
+    local = not args.policy and args.provider == "unsloth"
     key = os.environ.get("UNSLOTH_API_KEY")
     if local and not key and args.key_file.is_file():
         key = args.key_file.read_text().strip()
     if local and not key:
         die(f"no API key: set UNSLOTH_API_KEY or put one in {args.key_file}")
-    if not local and not args.model:
+    if not args.policy and not local and not args.model:
         die(f"--model is required with --provider {args.provider}")
     epico = str(Path(args.epico).resolve()) if os.sep in args.epico else args.epico
     if not shutil.which(epico):
@@ -195,7 +203,7 @@ def main():
         inline["providers"] = {"unsloth": {"models": {model_id: {"name": model_id, "capabilities": {"tools": True}}}}}
     else:
         model_id = args.model
-    model = f"{args.provider}/{model_id}"
+    model = args.policy or f"{args.provider}/{model_id}"
     agent_override = {}
     if args.prompt:
         prompt = args.prompt.resolve()
@@ -224,6 +232,12 @@ def main():
         with events.open("a") as f:
             f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
     prompt_name = args.prompt.name if args.prompt else "PROMPT.md"
+    if args.policy:
+        if args.policy == "symmetric":
+            import symmetric as driver
+        else:
+            import capacity as driver
+        prompt_name = args.policy
     print(f"fuse-agent: run {run_dir.name}, model {model}, prompt {prompt_name}, every {args.period:g}s"
           f"{' (dry run)' if args.dry_run else ''}; journal {journal}", file=sys.stderr)
     event(f"agent started: {model}, prompt {prompt_name}, every {args.period:g}s")
@@ -249,16 +263,22 @@ def main():
             record["skipped"] = "morph in flight"
             event(f"t={view['t_s']:.0f}s: a fuse/split is in progress, tick skipped")
         else:
-            message = (
-                "Current topology view:\n```json\n" + json.dumps(view, separators=(",", ":")) +
-                "\n```\n\nDeclared intents and their current attainment:\n```json\n" +
-                json.dumps(intents, separators=(",", ":")) +
-                "\n```\n\nYour recent decisions (oldest first):\n" + history_block(history[-args.history:]) +
-                "\n\nDecide now."
-            )
-            event(f"t={view['t_s']:.0f}s gen {view['generation']}: opencode session opened, asking the model")
-            text, tools, error, session = run_agent(message, model, args.agent_timeout, env)
-            decision = last_json_line(text)
+            if args.policy:
+                decision, error = driver.submit(view, ctl, args.dry_run)
+                tools, session = [], None
+            else:
+                message = (
+                    "Current topology view:\n```json\n" + json.dumps(view, separators=(",", ":")) +
+                    "\n```\n\nDeclared intents and their current attainment:\n```json\n" +
+                    json.dumps(intents, separators=(",", ":")) +
+                    "\n```\n\nYour recent decisions (oldest first):\n" + history_block(history[-args.history:]) +
+                    "\n\nDecide now."
+                )
+                event(f"t={view['t_s']:.0f}s gen {view['generation']}: opencode session opened, asking the model")
+                started = time.monotonic()
+                text, tools, error, session, usage = run_agent(message, model, args.agent_timeout, env)
+                record.update(opencode_s=round(time.monotonic() - started, 4), usage=usage)
+                decision = last_json_line(text)
             record.update(session=session, decision=decision, tools=tools,
                           agent_s=round(time.monotonic() - t0, 2))
             if error:
@@ -268,9 +288,9 @@ def main():
                 record["reply_tail"] = text[-500:]
             d = decision or {}
             if error or decision is None:
-                event(f"model failed after {record['agent_s']:.1f}s: {record['error'][:120]}")
+                event(f"policy failed after {record['agent_s']:.1f}s: {record['error'][:120]}")
             else:
-                event(f"model answered after {record['agent_s']:.1f}s: "
+                event(f"policy answered after {record['agent_s']:.1f}s: "
                       + " ".join(x for x in (d.get('action'), d.get('target')) if x)
                       + f" | {(d.get('reason') or '')[:160]}")
             action_id = submitted_action_id(decision, tools)

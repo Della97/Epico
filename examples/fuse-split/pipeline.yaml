@@ -1,0 +1,106 @@
+# fuse-split — a workload whose best physical topology changes mid-run, so the
+# right policy is fuse, then split, then fuse a different pair.
+#
+#   ingest -> parse -> calibrate -> seal -> sink
+#
+# `calibrate` sits in two declared fusible pairs. Only one can be fused at a
+# time: while `parse_calibrate` exists, `calibrate -> seal` reports
+# `unavailable` (calibrate is not a live stage), and it only becomes fusible
+# again after a split.
+#
+#   phase 1 (0-60 s, 24k ev/s, 2% anomalies): calibrate is the bottleneck
+#     (constant heavy work, max 2). Fusing parse -> calibrate pools
+#     4 + 2 = 6 replicas behind calibrate's work.
+#   phase 2 (60-120 s, 6.5k ev/s, 80% anomalies): seal is the bottleneck (an
+#     anomaly costs ~200x a normal reading, max 2). parse_calibrate is now
+#     idle capacity in the wrong place. The fix is to split it, then fuse
+#     calibrate -> seal to pool 2 + 2 = 4 replicas behind the seal.
+#
+# Data: `python3 gen_data.py` writes data/rates.csv and data/payloads.csv. The
+# phase of every event is fixed by its row, so it holds under backpressure.
+#
+# Run:   ./target/release/epico run --config examples/fuse-split/pipeline.yaml --project-root .
+# Agent: python3 agents/fuse/loop.py --provider openai --model <id> --period 10 \
+#            --prompt agents/fuse/PROMPT_mechanics.md
+
+package: epico:fusesplit@1.0.0
+
+nodes:
+  - name: local
+    host: 127.0.0.1
+    force_tcp: false
+
+types:
+  reading:
+    sensor_id: string
+    value:     f64
+    anomaly:   bool
+
+source:
+  kind: dataset
+  placement: local
+  pace: trace
+  rate: 24000
+  duration: 120
+  drop_policy: drain_trace
+  key_field: sensor_id
+  trace_file: ./data/rates.csv
+  payload_file: ./data/payloads.csv
+
+stages:
+  - name: ingest
+    placement: local
+    in:  reading
+    out: reading
+    src: ./stages/ingest.rs
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+  - name: parse
+    placement: local
+    in:  reading
+    out: reading
+    src: ./stages/parse.rs
+    scaling: { min: 1, max: 4, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+  - name: calibrate
+    placement: local
+    in:  reading
+    out: reading
+    src: ./stages/calibrate.rs
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+  - name: seal
+    placement: local
+    in:  reading
+    out: reading
+    src: ./stages/seal.rs
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+  - name: sink
+    placement: local
+    in:  reading
+    out: reading
+    src: ./stages/sink.rs
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+edges:
+  - ingest -> parse
+  - parse -> calibrate
+  - calibrate -> seal
+  - seal -> sink
+
+fusible:
+  - parse -> calibrate
+  - calibrate -> seal
+
+deploy:
+  host: localhost
+  this_host: local
+
+  source_format: binary
+  event_format:  binary
+
+  edge_impl: spsc
+  spsc_ring_cap: 512
+
+  resource_sample_interval_ms: 0
