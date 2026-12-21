@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import signal
 import subprocess
 import sys
@@ -17,17 +18,41 @@ REVERSE = ['none', 'bc_only', 'oracle', 'capacity', 'symmetric', 'agent_mech']
 PROMPTS = {'agent_full': 'PROMPT.md', 'agent_mech': 'PROMPT_mechanics.md'}
 M100 = {'low': 'pipeline_low.yaml', 'normal': 'pipeline.yaml', 'overload': 'pipeline_overload.yaml'}
 POLICIES = ['none', 'ab_only', 'oracle', 'controller', 'capacity', *PROMPTS]
-ALL_POLICIES = sorted({*POLICIES, *REVERSE, 'local_slm'})
+# fst: fuse-split with replica caps scaled for a many-core server (pipeline_titanic.yaml).
+# Static arms: ab_only keeps parse_calibrate, bc_only keeps calibrate_seal.
+FST = ['none', 'ab_only', 'bc_only', 'oracle', 'capacity', 'symmetric']
+# fsb: full replica budget, best static caps (examples/fuse-split-budget, made by size.py).
+# Fusing calibrate -> seal is the arm that pools the two anti-correlated peaks.
+FSB = ['none', 'bc_only', 'capacity', 'symmetric']
+FS_WORKLOADS = ('fs', 'fst', 'fsb', 'reverse')
+ALL_POLICIES = sorted({*POLICIES, *REVERSE, *FST, *FSB, 'local_slm'})
+FST_MORPHS = {
+    'ab_only': [(5.0, 'fuse: parse -> calibrate')],
+    'bc_only': [(5.0, 'fuse: calibrate -> seal')],
+    'oracle': [(5.0, 'fuse: parse -> calibrate'), (61.0, 'split: parse_calibrate'),
+               (62.0, 'fuse: calibrate -> seal')],
+}
 
 
-def config(workload, policy):
-    fs = workload in ('fs', 'reverse')
-    directory = {'reverse': 'fuse-split-reverse', 'fs': 'fuse-split'}.get(workload, 'm100-telemetry')
+def config(workload, policy, rate=None):
+    fs = workload in FS_WORKLOADS
+    directory = {'reverse': 'fuse-split-reverse', 'fs': 'fuse-split', 'fst': 'fuse-split', 'fsb': 'fuse-split-budget'}.get(workload, 'm100-telemetry')
     base = ROOT / 'examples' / directory
     name = ('pipeline_' + policy if policy in ('ab_only', 'oracle') else 'pipeline') + '.yaml'
-    if workload == 'reverse':
-        name = 'pipeline.yaml'
+    if workload in ('reverse', 'fst', 'fsb'):
+        name = 'pipeline_titanic.yaml' if workload == 'fst' else 'pipeline.yaml'
     text = (base / (name if fs else M100[workload])).read_text()
+    if workload == 'fsb' and policy == 'bc_only':
+        text += '\nmorphs:\n  - { at_s: 5.0, fuse: calibrate -> seal }\n'
+    if workload == 'fst' and policy in FST_MORPHS:
+        text += '\nmorphs:\n' + ''.join(f'  - {{ at_s: {t}, {m} }}\n' for t, m in FST_MORPHS[policy])
+    if rate is not None:
+        # Rate sweep: data generated with `gen_data.py --base RATE --out data_RATE`
+        # (fsb: `size.py --cores N --rate RATE`).
+        text, n = re.subn(r'^  rate: \d+$', f'  rate: {rate}', text, flags=re.M)
+        if not fs or n != 1:
+            raise ValueError('--rate only applies to the fuse-split workloads')
+        text = text.replace(': ./data/', f': ./data_{rate}/')
     if workload == 'reverse':
         text = text.replace('src: ../fuse-split/', f'src: {base.parent}/fuse-split/')
         if policy in ('bc_only', 'oracle'):
@@ -36,7 +61,7 @@ def config(workload, policy):
             text += '  - { at_s: 61.0, split: ash_elm }\n  - { at_s: 62.0, fuse: maple -> ash }\n'
     # These checked-in configs use relative stage and data paths. The generated
     # config lives next to the logs, so resolve them against the original YAML.
-    for folder in ('stages', 'data'):
+    for folder in ('stages', 'data' if rate is None else f'data_{rate}'):
         text = text.replace(f': ./{folder}/', f': {base / folder}/')
     key = 'resource_sample_interval_ms: 0'
     if text.count(key) != 1:
@@ -57,6 +82,10 @@ def plan(workloads, reps, seed, policies):
             arms = [p for p in POLICIES if workload == 'fs' or p != 'ab_only']
             if workload == 'reverse':
                 arms = REVERSE.copy()
+            if workload == 'fst':
+                arms = FST.copy()
+            if workload == 'fsb':
+                arms = FSB.copy()
             if include_slm:
                 arms.append('local_slm')
             rng.shuffle(arms)
@@ -129,7 +158,8 @@ def launch(folder, policy, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--out', type=Path, required=True)
-    parser.add_argument('--workloads', nargs='+', choices=['fs', 'reverse', *M100], default=['fs'])
+    parser.add_argument('--workloads', nargs='+', choices=['fs', 'fst', 'fsb', 'reverse', *M100], default=['fs'])
+    parser.add_argument('--rate', type=int, help='fuse-split phase-1 rate for a capacity sweep (needs data_RATE)')
     parser.add_argument('--policies', nargs='+', choices=ALL_POLICIES)
     parser.add_argument('--reps', type=int, default=1)
     parser.add_argument('--seed', type=int, default=74)
@@ -148,12 +178,14 @@ def main():
     for workload, policy, rep in plan(args.workloads, args.reps, args.seed, args.policies):
         dest = root/workload/policy/str(rep)
         print(time.strftime('%H:%M:%S'), workload, policy, rep, flush=True)
-        text = config(workload, policy)
+        text = config(workload, policy, args.rate)
         if args.dry_run:
             continue
         meta = dict(workload=workload, policy=policy, rep=rep, seed=args.seed,
                     model=args.model if policy in PROMPTS else None,
                     config_sha256=hashlib.sha256(text.encode()).hexdigest())
+        if args.rate is not None:
+            meta['rate'] = args.rate
         if policy == 'local_slm':
             meta['slm'] = dict(endpoint=args.slm_endpoint,
                                model=str(args.slm_model) if args.slm_model else None,

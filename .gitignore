@@ -47,3 +47,4 @@ publications/
 
 # Local agent skills
 /skills/
+examples/fuse-split-budget/data*/

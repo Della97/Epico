@@ -118,7 +118,7 @@ def measure(rd, workload, policy):
     slm_ticks = journal(rd/'slm_decisions.jsonl')
     ticks = slm_ticks if (policy == 'local_slm' or (not (rd/'fuse_agent.jsonl').exists() and slm_ticks)) else journal(rd/'fuse_agent.jsonl')
     c = s['counters']
-    fs = workload in ('fs', 'reverse')
+    fs = workload in ('fs', 'fst', 'fsb', 'reverse')
     if workload == 'reverse':
         chain = ['maple', 'ash', 'elm']
         sequence = ['fuse ash -> elm', 'split ash_elm', 'fuse maple -> ash']
@@ -165,6 +165,8 @@ def measure(rd, workload, policy):
             errors.append('partial driver coverage')
     if policy in ('oracle', 'ab_only', 'bc_only', 'none'):
         script = sequence[:1] if fs else ['fuse calibrate -> anomaly_seal']
+        if policy == 'bc_only' and workload != 'reverse':
+            script = sequence[2:]
         if policy == 'oracle' and fs:
             script = sequence
         if [a['action'] for a in commits] != ([] if policy == 'none' else script):
