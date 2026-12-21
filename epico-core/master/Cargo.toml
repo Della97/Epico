@@ -30,8 +30,8 @@ cold-start-opt = []
 profile = ["dep:pprof"]
 
 [dependencies]
-# Async Runtime & Networking
-tokio = { version = "1.35", features = ["full", "sync"] }
+epico-engine = { path = "../../epico-engine" }
+# Networking & CLI
 zmq = "0.10"
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
@@ -48,12 +48,10 @@ bytes = "1"
 
 # Embedded WebAssembly Engine — Component Model (Wasmtime 26)
 # Dynamic dispatch via Val — no bindgen! needed.
-wasmtime = { version = "26", features = ["component-model"] }
-wasmtime-wasi = "26"
-wasmtime-wasi-http = "26"
+wasmtime.workspace = true
+wasmtime-wasi.workspace = true
+wasmtime-wasi-http.workspace = true
 
-# Component-type introspection for load-time pipeline validation.
-wasmparser = "0.218"
 anyhow = "1"
 epico-logger = { path = "../logger" }
 

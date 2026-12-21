@@ -234,7 +234,11 @@ env_row EPICO_BINARY_EDGES     "(yaml)"  "1 = stage OUTPUT uses the binary envel
 
 printf '%s    execution%s\n' "$CYN" "$RST"
 env_row EPICO_DYNAMIC_DISPATCH "0"       "1 = force the dynamic Val path, bypassing typed dispatch"
+env_row EPICO_FUSE_IMPL        "chain"   "chain | composed — how fused pairs execute"
 env_row EPICO_NATIVE_STAGE     "(off)"   "passthrough | serde — BYPASS: wasm is NOT called"
+env_row EPICO_INIT_BUDGET_MS   "2000"    "guest initialization time budget (ms)"
+env_row EPICO_EVENT_BUDGET_MS  "500"     "per-event guest call budget (ms)"
+env_row EPICO_EPOCH_TICK_MS    "10"      "wasmtime epoch interruption ticker interval (ms)"
 
 printf '%s    source%s\n' "$CYN" "$RST"
 env_row EPICO_SOURCE_GEN       "0"       "1 = in-process generating source (no socket, no loadgen)"
@@ -244,9 +248,10 @@ env_row EPICO_SOURCE_COUNT     "5000000" "events for the generating source"
 env_row EPICO_SOURCE_SENSORS   "100"     "distinct sensor ids"
 env_row EPICO_SOURCE_SECONDS   "(none)"  "wall-clock cap; source emits EOS and stops"
 
-printf '%s    orchestration%s\n' "$CYN" "$RST"
+printf '%s    orchestration & telemetry%s\n' "$CYN" "$RST"
 env_row EPICO_EOS_DRAIN_SECS   "30"      "CLI grace period for the pipeline to drain after EOS"
 env_row EPICO_DISPATCHER       "(auto)"  "explicit dispatcher binary path"
+env_row EPICO_RAW_TELEMETRY_PATH "(off)" "enable bounded raw JSONL event capture"
 env_row EPICO_LOG              "info"    "debug | info | warn | error (JSONL keeps everything)"
 env_row EPICO_RUN_DIR          "(auto)"  "run directory for JSONL logs"
 
@@ -260,16 +265,23 @@ fi
 
 # ── done ─────────────────────────────────────────────────────────────────────
 
-printf '\n%s' "$BRAND"
-cat <<'BANNER'
-      ███████╗██████╗ ██╗ ██████╗ ██████╗
-      ██╔════╝██╔══██╗██║██╔════╝██╔═══██╗
-      █████╗  ██████╔╝██║██║     ██║   ██║
-      ██╔══╝  ██╔═══╝ ██║██║     ██║   ██║
-      ███████╗██║     ██║╚██████╗╚██████╔╝
-      ╚══════╝╚═╝     ╚═╝ ╚═════╝ ╚═════╝
-BANNER
-printf '%s' "$RST"
+printf '\n'
+# splash the EPICO banner in green ink — letters stay in the cream brand
+# colour, scattered green droplets around them read as a splash, not a box.
+# Each banner row's green left field is exactly 6 cols wide so the word
+# stays aligned; only the droplet positions vary.
+cat <<EPICO_SPLASH
+$GRN       '  ·        ✦    · *            ·    $RST
+$GRN   ·      ∙      ,   ✦       ·             *  $RST
+$GRN  ✦   $RST$BRAND      ███████╗██████╗ ██╗ ██████╗ ██████╗$RST$GRN      ·$RST
+$GRN      $RST$BRAND      ██╔════╝██╔══██╗██║██╔════╝██╔═══██╗$RST$GRN    ✦  $RST
+$GRN   ·  $RST$BRAND      █████╗  ██████╔╝██║██║     ██║   ██║$RST$GRN       $RST
+$GRN      $RST$BRAND      ██╔══╝  ██╔═══╝ ██║██║     ██║   ██║$RST$GRN    ∙  $RST
+$GRN '    $RST$BRAND      ███████╗██║     ██║╚██████╗╚██████╔╝$RST$GRN   *   $RST
+$GRN      $RST$BRAND      ╚══════╝╚═╝     ╚═╝ ╚═════╝ ╚═════╝$RST$GRN   ,   $RST
+$GRN     ·        *   ·    ✦         '       ∙      $RST
+$GRN   ,     ∙          ·  *            ✦     '     $RST
+EPICO_SPLASH
 printf '%s        a serverless runtime that rewrites its own topology%s\n' "$DIM" "$RST"
 printf '%s        v%s%s' "$BRAND" "$EPICO_VERSION_STR" "$RST"
 

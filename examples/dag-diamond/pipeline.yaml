@@ -14,7 +14,7 @@
 # Note the counts are exact, not approximate: 2× is the conservation
 # assertion, and any leak or duplicate shows up as a mismatch.
 #
-# Run:  tests/no_leak_dag.sh   (from repo root; iterates edge transports)
+# Run:  epico run   (from this directory)
 
 package: epico:dagdiamond@1.0.0
 
@@ -31,10 +31,8 @@ types:
 
 source:
   kind: loadgen
-  profile: pulse
-  count: 40000
-  pulse_events: 10000
-  pulse_idle_s: 3.0
+  profile: tp
+  count: 20000
   sensors: 100
 
 stages:

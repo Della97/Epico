@@ -15,7 +15,6 @@
 # unchanged control edge in the same summary.
 #
 # Run standalone:              epico run
-# Conservation across a morph: tests/no_leak_morph.sh
 # Break-even harness:          bench/morph_bench.sh
 
 package: epico:fusionchain@1.0.0

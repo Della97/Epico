@@ -11,13 +11,14 @@
 //!     Decode is format-SNIFFED (magic byte), so mixed pipelines work without
 //!     coordination: the loadgen keeps emitting JSON, the first stage decodes
 //!     JSON and (with `EPICO_BINARY_EDGES=1`) encodes binary out, downstream
-//!     stages and the collector sniff binary. EOS markers stay JSON end to end
-//!     (stages forward EOS bytes verbatim), so every EOS detector is unchanged.
+//!     stages and the collector sniff binary. EOS uses the separate framed
+//!     transport-control namespace defined by `epico-wire` and never enters
+//!     application-envelope decoding.
 //!
 //! Binary layout (all integers/floats little-endian):
 //!   [0]   u8  magic   = 0xEB
 //!   [1]   u8  version = 0x01
-//!   [2]   u8  flags        (bit0 = EOS; unused in practice, see above)
+//!   [2]   u8  flags        (bit0 is legacy/reserved; not EOS control)
 //!   [3]   u8  bench bitmap (bit0 = ts_wall, bit1 = ts, bit2 = seq)
 //!   ...   [f64 ts_wall] [f64 ts] [u64 seq]  — present per bitmap
 //!   u16 hop_count, then per hop:
@@ -36,7 +37,7 @@ use wasmtime::component::{Type, Val};
 // can emit the identical layout without depending on `master`. We re-use its
 // constants, the `Scalar` type (aliased to the historical `BinScalar` name),
 // the header/field writers, and the reader/decoder here.
-use epico_wire::{self as wire, Scalar as BinScalar, BIN_MAGIC, BIN_VERSION};
+use epico_wire::{self as wire, Scalar as BinScalar};
 pub(crate) use epico_wire::is_binary;
 
 use crate::conversion::{
@@ -60,40 +61,42 @@ impl EnvelopeFormat {
     }
 }
 
-/// True when the buffer carries the binary envelope magic.
-/// (Implementation re-exported from `epico-wire` — see the `use` above.)
+/// Telemetry-only header view decoded directly from binary or JSON events
+/// without allocating a `serde_json::Value` map on the binary hot path.
+pub(crate) struct TelemetryEvent {
+    pub ts_wall: Option<f64>,
+    pub seq: Option<u64>,
+    pub hops: Vec<(String, f64, f64)>,
+}
 
-/// Collector-side adapter: decode ONLY the telemetry-relevant header of a
-/// binary event (bench fields + hops) into the same JSON shape the collector
-/// already consumes (`bench_ts_wall`, `bench_ts`, `bench_seq`, `bench_hops`).
-/// Domain fields are skipped entirely — the collector never reads them — so
-/// this is strictly cheaper than the JSON parse it replaces.
-pub(crate) fn binary_to_telemetry_json(bytes: &[u8]) -> Option<serde_json::Value> {
-    let env = BinaryEnvelope::decode_header_only(bytes).ok()?;
-    let mut map = serde_json::Map::new();
-    if let Some(v) = env.ts_wall {
-        map.insert("bench_ts_wall".into(), serde_json::json!(v));
+pub(crate) fn decode_telemetry_event(bytes: &[u8]) -> Option<TelemetryEvent> {
+    if is_binary(bytes) {
+        let h = wire::decode_header_only(bytes).ok()?;
+        return Some(TelemetryEvent {
+            ts_wall: h.ts_wall,
+            seq: h.seq,
+            hops: h.hops,
+        });
     }
-    if let Some(v) = env.ts {
-        map.insert("bench_ts".into(), serde_json::json!(v));
+    let ev: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let ts_wall = ev.get("bench_ts_wall").and_then(|v| v.as_f64());
+    let seq = ev.get("bench_seq").and_then(|v| v.as_u64());
+    let mut hops = Vec::new();
+    if let Some(arr) = ev.get("bench_hops").and_then(|v| v.as_array()) {
+        hops.reserve(arr.len().min(64));
+        for hop in arr.iter().take(64) {
+            if let Some(a) = hop.as_array() {
+                if a.len() >= 3 {
+                    if let (Some(n), Some(e), Some(x)) =
+                        (a[0].as_str(), a[1].as_f64(), a[2].as_f64())
+                    {
+                        hops.push((n.to_string(), e, x));
+                    }
+                }
+            }
+        }
     }
-    if let Some(v) = env.seq {
-        map.insert("bench_seq".into(), serde_json::json!(v));
-    }
-    // Carried for the collector's live per-key occupancy sketch. Per-key skew
-    // is the highest-value scission signal there is and is invisible in every
-    // aggregate, but it is already on the wire (bitmap bit 3), so surfacing it
-    // costs one map insert on a decode that was already header-only.
-    if let Some(v) = env.key_hash {
-        map.insert("bench_key_hash".into(), serde_json::json!(v));
-    }
-    let hops: Vec<serde_json::Value> = env
-        .hops
-        .iter()
-        .map(|(n, e, x)| serde_json::json!([n, e, x]))
-        .collect();
-    map.insert("bench_hops".into(), serde_json::Value::Array(hops));
-    Some(serde_json::Value::Object(map))
+    Some(TelemetryEvent { ts_wall, seq, hops })
 }
 
 pub enum EventEnvelope {
@@ -114,23 +117,16 @@ impl EventEnvelope {
         }
     }
 
-    pub(crate) fn is_eos(&self) -> bool {
-        match self {
-            Self::Json(j) => j.is_eos(),
-            Self::Binary(b) => b.is_eos(),
-        }
-    }
-
     pub(crate) fn input_val(&self, fields: &[RecordField], record_type: &Type) -> Result<Val> {
         match self {
-            Self::Json(j) => Ok(j.input_val(fields, record_type)),
-            Self::Binary(b) => Ok(b.input_val(fields)),
+            Self::Json(j) => j.input_val(fields, record_type),
+            Self::Binary(b) => b.input_val(fields),
         }
     }
 
     pub(crate) fn bench_val(&self, bench_type: &Type) -> Result<Val> {
         match self {
-            Self::Json(j) => Ok(j.bench_val(bench_type)),
+            Self::Json(j) => j.bench_val(bench_type),
             Self::Binary(b) => Ok(b.bench_val(bench_type)),
         }
     }
@@ -190,7 +186,7 @@ impl EventEnvelope {
                     Self::Json(j) => bench_val_to_json(bench_val, &j.value, new_hops),
                     Self::Binary(b) => b.bench_json_with_hops(new_hops),
                 };
-                let out_json = record_val_to_json(event_val, output_fields);
+                let out_json = record_val_to_json(event_val, output_fields)?;
                 let mut final_obj = match out_json {
                     serde_json::Value::Object(m) => m,
                     _ => serde_json::Map::new(),
@@ -206,7 +202,7 @@ impl EventEnvelope {
             }
             EnvelopeFormat::Binary => {
                 let (ts_wall, ts, seq, hops) = self.bench_parts();
-                Ok(write_binary(
+                write_binary(
                     ts_wall,
                     ts,
                     seq,
@@ -214,7 +210,7 @@ impl EventEnvelope {
                     &hops,
                     new_hops,
                     Some((event_val, output_fields)),
-                ))
+                )
             }
         }
     }
@@ -277,7 +273,7 @@ impl EventEnvelope {
                 }
                 Ok(Bytes::from(serde_json::to_vec(&obj)?))
             }
-            Self::Binary(b) => Ok(write_binary_raw_fields(
+            Self::Binary(b) => write_binary_raw_fields(
                 b.ts_wall,
                 b.ts,
                 b.seq,
@@ -285,7 +281,7 @@ impl EventEnvelope {
                 &b.hops,
                 &[(stage_name, enter_ts, exit_ts)],
                 &b.fields,
-            )),
+            ),
         }
     }
 }
@@ -299,20 +295,72 @@ pub struct JsonEnvelope {
 impl JsonEnvelope {
     fn decode(bytes: Bytes) -> Result<Self> {
         let value = serde_json::from_slice(bytes.as_ref())?;
+        validate_json_bench_metadata(&value)?;
         Ok(Self { value })
     }
 
-    fn is_eos(&self) -> bool {
-        self.value.get("__epico_eos").and_then(|v| v.as_bool()) == Some(true)
-    }
-
-    fn input_val(&self, fields: &[RecordField], record_type: &Type) -> Val {
+    fn input_val(&self, fields: &[RecordField], record_type: &Type) -> Result<Val> {
         json_to_record_val(&self.value, fields, record_type)
     }
 
-    fn bench_val(&self, bench_type: &Type) -> Val {
+    fn bench_val(&self, bench_type: &Type) -> Result<Val> {
         json_to_bench_val(&self.value, bench_type)
     }
+}
+
+fn validate_json_bench_metadata(value: &serde_json::Value) -> Result<()> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("event envelope must be a JSON object"))?;
+    strict_optional_f64(value, "bench_ts_wall")?;
+    strict_optional_f64(value, "bench_ts")?;
+    strict_optional_u64(value, "bench_seq")?;
+
+    let Some(hops) = object.get("bench_hops") else {
+        return Ok(());
+    };
+    if hops.is_null() {
+        return Ok(());
+    }
+    let hops = hops
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("field \"bench_hops\": expected array, got {hops}"))?;
+    if hops.len() > usize::from(u16::MAX) {
+        bail!("field \"bench_hops\": count exceeds {}", u16::MAX);
+    }
+    for (index, hop) in hops.iter().enumerate() {
+        let hop = hop.as_array().ok_or_else(|| {
+            anyhow::anyhow!("field \"bench_hops\"[{index}]: expected [stage, enter, exit]")
+        })?;
+        if hop.len() != 3 {
+            bail!(
+                "field \"bench_hops\"[{index}]: expected exactly 3 elements, got {}",
+                hop.len()
+            );
+        }
+        let stage = hop[0].as_str().ok_or_else(|| {
+            anyhow::anyhow!("field \"bench_hops\"[{index}][0]: expected string")
+        })?;
+        if stage.len() > usize::from(u8::MAX) {
+            bail!(
+                "field \"bench_hops\"[{index}][0]: UTF-8 name length exceeds {} bytes",
+                u8::MAX
+            );
+        }
+        for (position, label) in [(1, "enter"), (2, "exit")] {
+            let timestamp = hop[position].as_f64().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "field \"bench_hops\"[{index}][{position}] ({label}): expected finite f64"
+                )
+            })?;
+            if !timestamp.is_finite() {
+                bail!(
+                    "field \"bench_hops\"[{index}][{position}] ({label}): expected finite f64"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 // ── Binary envelope ───────────────────────────────────────────────────────────
@@ -324,11 +372,11 @@ impl JsonEnvelope {
 #[derive(Debug, Clone)]
 pub(crate) struct BinField {
     name: String,
+    kind: u8,
     scalar: Option<BinScalar>,
 }
 
 pub struct BinaryEnvelope {
-    flags: u8,
     ts_wall: Option<f64>,
     ts: Option<f64>,
     seq: Option<u64>,
@@ -339,89 +387,63 @@ pub struct BinaryEnvelope {
 
 impl BinaryEnvelope {
     fn decode(bytes: Bytes) -> Result<Self> {
-        Self::decode_inner(bytes.as_ref(), true)
+        let (header, fields) = wire::decode(bytes.as_ref())?;
+        Ok(Self {
+            ts_wall: header.ts_wall,
+            ts: header.ts,
+            seq: header.seq,
+            key_hash: header.key_hash,
+            hops: header.hops,
+            fields: fields
+                .into_iter()
+                .map(|field| BinField {
+                    name: field.name,
+                    kind: field.kind,
+                    scalar: field.scalar,
+                })
+                .collect(),
+        })
     }
 
-    fn decode_header_only(bytes: &[u8]) -> Result<Self> {
-        Self::decode_inner(bytes, false)
-    }
-
-    fn decode_inner(b: &[u8], with_fields: bool) -> Result<Self> {
-        let mut c = wire::Reader::new(b);
-        let magic = c.u8()?;
-        let version = c.u8()?;
-        if magic != BIN_MAGIC
-            || (version != BIN_VERSION && version != wire::BIN_VERSION_KEYED)
-        {
-            bail!("not a binary envelope (magic {magic:#x} ver {version})");
-        }
-        let flags = c.u8()?;
-        let bitmap = c.u8()?;
-        let ts_wall = if bitmap & 1 != 0 { Some(c.f64()?) } else { None };
-        let ts = if bitmap & 2 != 0 { Some(c.f64()?) } else { None };
-        let seq = if bitmap & 4 != 0 { Some(c.u64()?) } else { None };
-        let key_hash = if bitmap & 8 != 0 { Some(c.u64()?) } else { None };
-
-        let hop_count = c.u16()? as usize;
-        let mut hops = Vec::with_capacity(hop_count);
-        for _ in 0..hop_count {
-            let nlen = c.u8()? as usize;
-            let name = c.str_n(nlen)?;
-            let enter = c.f64()?;
-            let exit = c.f64()?;
-            hops.push((name, enter, exit));
-        }
-
-        let mut fields = Vec::new();
-        if with_fields {
-            let field_count = c.u16()? as usize;
-            fields.reserve(field_count);
-            for _ in 0..field_count {
-                let kind = c.u8()?;
-                let present = c.u8()? != 0;
-                let nlen = c.u8()? as usize;
-                let name = c.str_n(nlen)?;
-                // `Reader::scalar` reads the payload for this kind tag and
-                // rejects unknown kinds — the single shared decode path.
-                let scalar = if present { Some(c.scalar(kind)?) } else { None };
-                fields.push(BinField { name, scalar });
-            }
-        }
-
-        Ok(Self { flags, ts_wall, ts, seq, key_hash, hops, fields })
-    }
-
-    fn is_eos(&self) -> bool {
-        self.flags & 1 != 0
-    }
-
-    /// Build the event `Val::Record` from decoded fields, honoring the cached
-    /// field layout exactly like `json_to_record_val` does for JSON: missing
-    /// or kind-mismatched fields fall back to defaults (non-option) or None.
-    fn input_val(&self, fields: &[RecordField]) -> Val {
-        let vals: Vec<(String, Val)> = fields
-            .iter()
-            .map(|f| {
-                let found = self
-                    .fields
-                    .iter()
-                    .find(|bf| bf.name == f.json_name)
-                    .and_then(|bf| bf.scalar.as_ref());
-                let val = match (f.is_option, found) {
-                    (true, Some(s)) => match scalar_to_val(s, f.inner_kind) {
-                        Some(v) => Val::Option(Some(Box::new(v))),
-                        None => Val::Option(None),
-                    },
-                    (true, None) => Val::Option(None),
-                    (false, Some(s)) => {
-                        scalar_to_val(s, f.inner_kind).unwrap_or_else(|| default_val(f.inner_kind))
+    /// Build the event `Val::Record` from decoded fields. Required fields and
+    /// present optional fields must match the component's declared scalar type.
+    fn input_val(&self, fields: &[RecordField]) -> Result<Val> {
+        let mut vals = Vec::with_capacity(fields.len());
+        for field in fields {
+            let found = self.fields.iter().find(|bf| bf.name == field.json_name);
+            let val = match found {
+                None if field.is_option => Val::Option(None),
+                None => bail!(
+                    "required field {:?} is missing (expected {})",
+                    field.json_name,
+                    crate::conversion::kind_name(field.inner_kind)
+                ),
+                Some(BinField { scalar: None, .. }) if field.is_option => Val::Option(None),
+                Some(BinField { scalar: None, .. }) => bail!(
+                    "required field {:?} is absent (expected {})",
+                    field.json_name,
+                    crate::conversion::kind_name(field.inner_kind)
+                ),
+                Some(bin_field) => {
+                    let scalar = bin_field.scalar.as_ref().expect("present field checked above");
+                    let converted = scalar_to_val(scalar, field.inner_kind).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "field {:?}: wire kind {} is incompatible with required {}",
+                            field.json_name,
+                            bin_field.kind,
+                            crate::conversion::kind_name(field.inner_kind)
+                        )
+                    })?;
+                    if field.is_option {
+                        Val::Option(Some(Box::new(converted)))
+                    } else {
+                        converted
                     }
-                    (false, None) => default_val(f.inner_kind),
-                };
-                (f.name.clone(), val)
-            })
-            .collect();
-        Val::Record(vals)
+                }
+            };
+            vals.push((field.name.clone(), val));
+        }
+        Ok(Val::Record(vals))
     }
 
     /// Same fixed shape as `json_to_bench_val`.
@@ -489,19 +511,6 @@ fn scalar_to_val(s: &BinScalar, kind: FieldKind) -> Option<Val> {
     })
 }
 
-fn default_val(kind: FieldKind) -> Val {
-    match kind {
-        FieldKind::String => Val::String(String::new()),
-        FieldKind::F64 => Val::Float64(0.0),
-        FieldKind::F32 => Val::Float32(0.0),
-        FieldKind::U64 => Val::U64(0),
-        FieldKind::U32 => Val::U32(0),
-        FieldKind::S64 => Val::S64(0),
-        FieldKind::S32 => Val::S32(0),
-        FieldKind::Bool => Val::Bool(false),
-    }
-}
-
 // ── Binary writer ─────────────────────────────────────────────────────────────
 
 fn kind_tag(kind: FieldKind) -> u8 {
@@ -529,9 +538,9 @@ fn write_binary(
     hops: &[(String, f64, f64)],
     new_hops: &[wire::Hop<'_>],
     event: Option<(&Val, &[RecordField])>,
-) -> Bytes {
+) -> Result<Bytes> {
     let mut out = Vec::with_capacity(96 + (hops.len() + new_hops.len()) * 40);
-    wire::write_header_hops(&mut out, ts_wall, ts, seq, key_hash, hops, new_hops);
+    wire::write_header_hops(&mut out, ts_wall, ts, seq, key_hash, hops, new_hops)?;
 
     let count_pos = out.len();
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -542,13 +551,20 @@ fn write_binary(
             for (name, fval) in rec.iter() {
                 let Some(f) = fields.iter().find(|f| f.name == *name) else { continue };
                 let scalar = val_to_scalar(fval, f);
-                wire::write_field(&mut out, &f.json_name, kind_tag(f.inner_kind), scalar.as_ref());
-                n_fields += 1;
+                wire::write_field(
+                    &mut out,
+                    &f.json_name,
+                    kind_tag(f.inner_kind),
+                    scalar.as_ref(),
+                )?;
+                n_fields = n_fields.checked_add(1).ok_or_else(|| {
+                    anyhow::anyhow!("binary envelope: field count exceeds {}", u16::MAX)
+                })?;
             }
         }
     }
     out[count_pos..count_pos + 2].copy_from_slice(&n_fields.to_le_bytes());
-    Bytes::from(out)
+    Ok(Bytes::from(out))
 }
 
 /// Encode from already-decoded `BinField`s (the serde-bypass identity path).
@@ -560,17 +576,18 @@ fn write_binary_raw_fields(
     hops: &[(String, f64, f64)],
     new_hops: &[wire::Hop<'_>],
     fields: &[BinField],
-) -> Bytes {
+) -> Result<Bytes> {
+    let field_count = u16::try_from(fields.len())
+        .map_err(|_| anyhow::anyhow!("binary envelope: field count exceeds {}", u16::MAX))?;
     let mut out = Vec::with_capacity(96 + (hops.len() + new_hops.len()) * 40);
-    wire::write_header_hops(&mut out, ts_wall, ts, seq, key_hash, hops, new_hops);
-    out.extend_from_slice(&(fields.len().min(u16::MAX as usize) as u16).to_le_bytes());
-    for f in fields.iter().take(u16::MAX as usize) {
+    wire::write_header_hops(&mut out, ts_wall, ts, seq, key_hash, hops, new_hops)?;
+    out.extend_from_slice(&field_count.to_le_bytes());
+    for f in fields {
         // An absent field still carries its original kind tag so the schema
-        // kind survives the hop; derive it from the scalar when present.
-        let tag = f.scalar.as_ref().map(BinScalar::tag).unwrap_or(wire::tag::STR);
-        wire::write_field(&mut out, &f.name, tag, f.scalar.as_ref());
+        // kind survives the hop.
+        wire::write_field(&mut out, &f.name, f.kind, f.scalar.as_ref())?;
     }
-    Bytes::from(out)
+    Ok(Bytes::from(out))
 }
 
 /// Extract a wire scalar from a post-call field Val, honoring option-ness.
@@ -598,107 +615,7 @@ fn val_to_scalar(val: &Val, field: &RecordField) -> Option<BinScalar> {
 }
 
 // ── Cursor ────────────────────────────────────────────────────────────────────
-// The byte cursor now lives in `epico-wire` as `wire::Reader`; `decode_inner`
-// uses it directly.
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn rf(name: &str, kind: FieldKind, opt: bool) -> RecordField {
-        RecordField {
-            name: name.replace('_', "-"),
-            json_name: name.to_string(),
-            is_option: opt,
-            inner_kind: kind,
-        }
-    }
-
-    #[test]
-    fn binary_roundtrip() {
-        let fields = vec![
-            rf("sensor_id", FieldKind::String, false),
-            rf("value", FieldKind::F64, false),
-            rf("unit", FieldKind::String, true),
-        ];
-        let val = Val::Record(vec![
-            ("sensor-id".to_string(), Val::String("s-42".into())),
-            ("value".to_string(), Val::Float64(21.5)),
-            ("unit".to_string(), Val::Option(None)),
-        ]);
-        let hops = vec![("relay#0".to_string(), 1.0, 1.5)];
-        let bytes = write_binary(
-            Some(123.4),
-            Some(123.4),
-            Some(7),
-            Some(epico_wire::fnv1a64(b"sensor-1")),
-            &hops,
-            &[("forward#1", 2.0, 2.5)],
-            Some((&val, &fields)),
-        );
-        assert!(is_binary(&bytes));
-        let env = BinaryEnvelope::decode(bytes).unwrap();
-        assert_eq!(env.ts_wall, Some(123.4));
-        assert_eq!(env.seq, Some(7));
-        assert_eq!(env.hops.len(), 2);
-        assert_eq!(env.hops[1].0, "forward#1");
-        let v = env.input_val(&fields);
-        if let Val::Record(rec) = v {
-            assert_eq!(rec[0].1, Val::String("s-42".into()));
-            assert_eq!(rec[1].1, Val::Float64(21.5));
-            assert_eq!(rec[2].1, Val::Option(None));
-        } else {
-            panic!("not a record");
-        }
-        // telemetry adapter
-        let bytes2 = write_binary(Some(9.0), None, None, None, &[], &[], None);
-        let tj = binary_to_telemetry_json(&bytes2).unwrap();
-        assert_eq!(tj["bench_ts_wall"].as_f64(), Some(9.0));
-    }
-
-    /// A fused worker appends one hop per half in a single encode. Both halves
-    /// must survive, in order, after the hops the event already carried — that
-    /// is what makes the contracted edge's `inter_stage` gap collapse to ~0
-    /// while `per_stage_latency_ms` still attributes time to each half.
-    #[test]
-    fn binary_multi_hop_append_preserves_order() {
-        let carried = vec![("ingest#0".to_string(), 1.0, 1.1)];
-        let bytes = write_binary(
-            Some(1.0), None, Some(3), None,
-            &carried,
-            &[("normalize#2", 2.0, 2.25), ("detect#2", 2.25, 2.5)],
-            None,
-        );
-        let env = BinaryEnvelope::decode(bytes).unwrap();
-        let names: Vec<&str> = env.hops.iter().map(|(n, _, _)| n.as_str()).collect();
-        assert_eq!(names, vec!["ingest#0", "normalize#2", "detect#2"]);
-        // Zero-width gap between the fused halves: B enters exactly when A exits.
-        assert_eq!(env.hops[1].2, env.hops[2].1);
-    }
-
-    /// The JSON arm must append the same hop sequence as the binary arm.
-    #[test]
-    fn json_multi_hop_append_preserves_order() {
-        let input = serde_json::json!({
-            "bench_ts_wall": 1.0,
-            "bench_hops": [["ingest#0", 1.0, 1.1]],
-        });
-        let env = EventEnvelope::Json(JsonEnvelope { value: input });
-        let bytes = env
-            .encode_output_hops(
-                &Val::Record(vec![]),
-                &[],
-                &Val::Bool(false),
-                &[("normalize#2", 2.0, 2.25), ("detect#2", 2.25, 2.5)],
-                EnvelopeFormat::Json,
-            )
-            .unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        let hops = v["bench_hops"].as_array().unwrap();
-        let names: Vec<&str> = hops.iter().map(|h| h[0].as_str().unwrap()).collect();
-        assert_eq!(names, vec!["ingest#0", "normalize#2", "detect#2"]);
-    }
-}
+// The strict byte cursor and full-frame decoder live in `epico-wire`.
 
 // ── Typed-dispatch support ────────────────────────────────────────────────────
 
@@ -706,27 +623,40 @@ use crate::typed::{EventView, WireValue};
 
 impl EventEnvelope {
     /// Bench scalars of the input event: (ts_wall, ts, seq).
-    pub(crate) fn bench_scalars(&self) -> (Option<f64>, Option<f64>, Option<u64>) {
+    pub(crate) fn bench_scalars(&self) -> Result<(Option<f64>, Option<f64>, Option<u64>)> {
         match self {
-            Self::Json(j) => (
-                j.value.get("bench_ts_wall").and_then(|x| x.as_f64()),
-                j.value.get("bench_ts").and_then(|x| x.as_f64()),
-                j.value.get("bench_seq").and_then(|x| x.as_u64()),
-            ),
-            Self::Binary(b) => (b.ts_wall, b.ts, b.seq),
+            Self::Json(j) => Ok((
+                strict_optional_f64(&j.value, "bench_ts_wall")?,
+                strict_optional_f64(&j.value, "bench_ts")?,
+                strict_optional_u64(&j.value, "bench_seq")?,
+            )),
+            Self::Binary(b) => Ok((b.ts_wall, b.ts, b.seq)),
         }
     }
 
     /// Encode a typed stage's output: wire fields + carried bench metadata +
-    /// the new hop, in the requested format. The typed twin of encode_output.
+    /// the new hops (one per logical stage the call ran), in the requested
+    /// format. The typed twin of encode_output_hops.
     pub(crate) fn encode_typed(
         &self,
         fields: &[(&'static str, WireValue)],
-        hop_label: &str,
-        enter_ts: f64,
-        exit_ts: f64,
+        new_hops: &[wire::Hop<'_>],
         out: EnvelopeFormat,
     ) -> Result<Bytes> {
+        if new_hops.iter().any(|(_, enter, exit)| !enter.is_finite() || !exit.is_finite()) {
+            bail!("typed output hop timestamps must be finite");
+        }
+        for (name, value) in fields {
+            match value {
+                WireValue::F64(value) if !value.is_finite() => {
+                    bail!("field {name:?}: typed output f64 must be finite")
+                }
+                WireValue::F32(value) if !value.is_finite() => {
+                    bail!("field {name:?}: typed output f32 must be finite")
+                }
+                _ => {}
+            }
+        }
         match out {
             EnvelopeFormat::Json => {
                 let mut map = serde_json::Map::with_capacity(fields.len() + 4);
@@ -759,11 +689,13 @@ impl EventEnvelope {
                             .and_then(|v| v.as_array())
                             .cloned()
                             .unwrap_or_default();
-                        hops.push(serde_json::json!([hop_label, enter_ts, exit_ts]));
+                        for (label, enter, exit) in new_hops {
+                            hops.push(serde_json::json!([label, enter, exit]));
+                        }
                         bm.insert("bench_hops".to_string(), serde_json::Value::Array(hops));
                         serde_json::Value::Object(bm)
                     }
-                    Self::Binary(b) => b.bench_json_with_hops(&[(hop_label, enter_ts, exit_ts)]),
+                    Self::Binary(b) => b.bench_json_with_hops(new_hops),
                 };
                 if let serde_json::Value::Object(bm) = bench_json {
                     for (k, v) in bm {
@@ -774,98 +706,197 @@ impl EventEnvelope {
             }
             EnvelopeFormat::Binary => {
                 let (ts_wall, ts, seq, hops) = self.bench_parts();
-                Ok(write_binary_typed(
+                write_binary_typed(
                     ts_wall, ts, seq, self.key_hash(), &hops,
-                    Some((hop_label, enter_ts, exit_ts)),
+                    new_hops,
                     fields,
-                ))
+                )
             }
         }
     }
 }
 
 impl EventView for EventEnvelope {
-    fn str_field(&self, n: &str) -> Option<String> {
+    fn str_field(&self, n: &str) -> crate::typed::EventResult<Option<String>> {
         match self {
-            Self::Json(j) => j.value.get(n).and_then(|v| v.as_str()).map(str::to_string),
-            Self::Binary(b) => b.field(n).and_then(|s| match s {
-                BinScalar::Str(v) => Some(v.clone()),
-                _ => None,
-            }),
+            Self::Json(j) => json_optional(&j.value, n)?
+                .map(|v| v.as_str().map(str::to_string).ok_or_else(|| field_type_error(n, "string", v)))
+                .transpose(),
+            Self::Binary(b) => binary_optional(b, n)?
+                .map(|s| match s {
+                    BinScalar::Str(v) => Ok(v.clone()),
+                    _ => Err(field_wire_type_error(n, "string", s)),
+                })
+                .transpose(),
         }
     }
-    fn f64_field(&self, n: &str) -> Option<f64> {
+    fn f64_field(&self, n: &str) -> crate::typed::EventResult<Option<f64>> {
         match self {
-            Self::Json(j) => j.value.get(n).and_then(|v| v.as_f64()),
-            Self::Binary(b) => b.field(n).and_then(|s| match s {
-                BinScalar::F64(v) => Some(*v),
-                _ => None,
-            }),
+            Self::Json(j) => json_optional(&j.value, n)?
+                .map(|v| {
+                    let value = v.as_f64().ok_or_else(|| field_type_error(n, "f64", v))?;
+                    if !value.is_finite() {
+                        bail!("field {n:?}: expected finite f64, got {value}");
+                    }
+                    Ok(value)
+                })
+                .transpose(),
+            Self::Binary(b) => binary_optional(b, n)?
+                .map(|s| match s {
+                    BinScalar::F64(v) if v.is_finite() => Ok(*v),
+                    BinScalar::F64(v) => Err(anyhow::anyhow!("field {n:?}: expected finite f64, got {v}")),
+                    _ => Err(field_wire_type_error(n, "f64", s)),
+                })
+                .transpose(),
         }
     }
-    fn f32_field(&self, n: &str) -> Option<f32> {
+    fn f32_field(&self, n: &str) -> crate::typed::EventResult<Option<f32>> {
         match self {
-            Self::Json(j) => j.value.get(n).and_then(|v| v.as_f64()).map(|v| v as f32),
-            Self::Binary(b) => b.field(n).and_then(|s| match s {
-                BinScalar::F32(v) => Some(*v),
-                _ => None,
-            }),
+            Self::Json(j) => json_optional(&j.value, n)?
+                .map(|v| {
+                    let source = v.as_f64().ok_or_else(|| field_type_error(n, "f32", v))?;
+                    let value = source as f32;
+                    if !source.is_finite() || !value.is_finite() {
+                        bail!("field {n:?}: value {source} is outside the finite f32 range");
+                    }
+                    Ok(value)
+                })
+                .transpose(),
+            Self::Binary(b) => binary_optional(b, n)?
+                .map(|s| match s {
+                    BinScalar::F32(v) if v.is_finite() => Ok(*v),
+                    BinScalar::F32(v) => Err(anyhow::anyhow!("field {n:?}: expected finite f32, got {v}")),
+                    _ => Err(field_wire_type_error(n, "f32", s)),
+                })
+                .transpose(),
         }
     }
-    fn u64_field(&self, n: &str) -> Option<u64> {
+    fn u64_field(&self, n: &str) -> crate::typed::EventResult<Option<u64>> {
         match self {
-            Self::Json(j) => j.value.get(n).and_then(|v| v.as_u64()),
-            Self::Binary(b) => b.field(n).and_then(|s| match s {
-                BinScalar::U64(v) => Some(*v),
-                _ => None,
-            }),
+            Self::Json(j) => json_optional(&j.value, n)?
+                .map(|v| v.as_u64().ok_or_else(|| field_type_error(n, "u64", v)))
+                .transpose(),
+            Self::Binary(b) => binary_optional(b, n)?
+                .map(|s| match s {
+                    BinScalar::U64(v) => Ok(*v),
+                    _ => Err(field_wire_type_error(n, "u64", s)),
+                })
+                .transpose(),
         }
     }
-    fn u32_field(&self, n: &str) -> Option<u32> {
+    fn u32_field(&self, n: &str) -> crate::typed::EventResult<Option<u32>> {
         match self {
-            Self::Json(j) => j.value.get(n).and_then(|v| v.as_u64()).map(|v| v as u32),
-            Self::Binary(b) => b.field(n).and_then(|s| match s {
-                BinScalar::U32(v) => Some(*v),
-                _ => None,
-            }),
+            Self::Json(j) => json_optional(&j.value, n)?
+                .map(|v| {
+                    let value = v.as_u64().ok_or_else(|| field_type_error(n, "u32", v))?;
+                    u32::try_from(value)
+                        .map_err(|_| anyhow::anyhow!("field {n:?}: value {value} is outside u32 range"))
+                })
+                .transpose(),
+            Self::Binary(b) => binary_optional(b, n)?
+                .map(|s| match s {
+                    BinScalar::U32(v) => Ok(*v),
+                    _ => Err(field_wire_type_error(n, "u32", s)),
+                })
+                .transpose(),
         }
     }
-    fn s64_field(&self, n: &str) -> Option<i64> {
+    fn s64_field(&self, n: &str) -> crate::typed::EventResult<Option<i64>> {
         match self {
-            Self::Json(j) => j.value.get(n).and_then(|v| v.as_i64()),
-            Self::Binary(b) => b.field(n).and_then(|s| match s {
-                BinScalar::S64(v) => Some(*v),
-                _ => None,
-            }),
+            Self::Json(j) => json_optional(&j.value, n)?
+                .map(|v| v.as_i64().ok_or_else(|| field_type_error(n, "s64", v)))
+                .transpose(),
+            Self::Binary(b) => binary_optional(b, n)?
+                .map(|s| match s {
+                    BinScalar::S64(v) => Ok(*v),
+                    _ => Err(field_wire_type_error(n, "s64", s)),
+                })
+                .transpose(),
         }
     }
-    fn s32_field(&self, n: &str) -> Option<i32> {
+    fn s32_field(&self, n: &str) -> crate::typed::EventResult<Option<i32>> {
         match self {
-            Self::Json(j) => j.value.get(n).and_then(|v| v.as_i64()).map(|v| v as i32),
-            Self::Binary(b) => b.field(n).and_then(|s| match s {
-                BinScalar::S32(v) => Some(*v),
-                _ => None,
-            }),
+            Self::Json(j) => json_optional(&j.value, n)?
+                .map(|v| {
+                    let value = v.as_i64().ok_or_else(|| field_type_error(n, "s32", v))?;
+                    i32::try_from(value)
+                        .map_err(|_| anyhow::anyhow!("field {n:?}: value {value} is outside s32 range"))
+                })
+                .transpose(),
+            Self::Binary(b) => binary_optional(b, n)?
+                .map(|s| match s {
+                    BinScalar::S32(v) => Ok(*v),
+                    _ => Err(field_wire_type_error(n, "s32", s)),
+                })
+                .transpose(),
         }
     }
-    fn bool_field(&self, n: &str) -> Option<bool> {
+    fn bool_field(&self, n: &str) -> crate::typed::EventResult<Option<bool>> {
         match self {
-            Self::Json(j) => j.value.get(n).and_then(|v| v.as_bool()),
-            Self::Binary(b) => b.field(n).and_then(|s| match s {
-                BinScalar::Bool(v) => Some(*v),
-                _ => None,
-            }),
+            Self::Json(j) => json_optional(&j.value, n)?
+                .map(|v| v.as_bool().ok_or_else(|| field_type_error(n, "bool", v)))
+                .transpose(),
+            Self::Binary(b) => binary_optional(b, n)?
+                .map(|s| match s {
+                    BinScalar::Bool(v) => Ok(*v),
+                    _ => Err(field_wire_type_error(n, "bool", s)),
+                })
+                .transpose(),
         }
     }
 }
 
-impl BinaryEnvelope {
-    fn field(&self, json_name: &str) -> Option<&BinScalar> {
-        self.fields
-            .iter()
-            .find(|f| f.name == json_name)
-            .and_then(|f| f.scalar.as_ref())
+fn json_optional<'a>(
+    json: &'a serde_json::Value,
+    name: &str,
+) -> Result<Option<&'a serde_json::Value>> {
+    match json.get(name) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => Ok(Some(value)),
     }
+}
+
+fn strict_optional_f64(json: &serde_json::Value, name: &str) -> Result<Option<f64>> {
+    json_optional(json, name)?
+        .map(|value| {
+            let value = value
+                .as_f64()
+                .ok_or_else(|| field_type_error(name, "finite f64", value))?;
+            if !value.is_finite() {
+                bail!("field {name:?}: expected finite f64, got {value}");
+            }
+            Ok(value)
+        })
+        .transpose()
+}
+
+fn strict_optional_u64(json: &serde_json::Value, name: &str) -> Result<Option<u64>> {
+    json_optional(json, name)?
+        .map(|value| {
+            value
+                .as_u64()
+                .ok_or_else(|| field_type_error(name, "u64", value))
+        })
+        .transpose()
+}
+
+fn binary_optional<'a>(
+    envelope: &'a BinaryEnvelope,
+    name: &str,
+) -> Result<Option<&'a BinScalar>> {
+    Ok(envelope
+        .fields
+        .iter()
+        .find(|field| field.name == name)
+        .and_then(|field| field.scalar.as_ref()))
+}
+
+fn field_type_error(name: &str, expected: &str, value: &serde_json::Value) -> anyhow::Error {
+    anyhow::anyhow!("field {name:?}: expected {expected}, got {value}")
+}
+
+fn field_wire_type_error(name: &str, expected: &str, value: &BinScalar) -> anyhow::Error {
+    anyhow::anyhow!("field {name:?}: expected {expected}, got wire kind {}", value.tag())
 }
 
 /// Encode a binary envelope from typed wire fields.
@@ -875,13 +906,15 @@ fn write_binary_typed(
     seq: Option<u64>,
     key_hash: Option<u64>,
     hops: &[(String, f64, f64)],
-    new_hop: Option<(&str, f64, f64)>,
+    new_hops: &[wire::Hop<'_>],
     fields: &[(&'static str, WireValue)],
-) -> Bytes {
+) -> Result<Bytes> {
+    let field_count = u16::try_from(fields.len())
+        .map_err(|_| anyhow::anyhow!("binary envelope: field count exceeds {}", u16::MAX))?;
     let mut out = Vec::with_capacity(96 + hops.len() * 40);
-    wire::write_header(&mut out, ts_wall, ts, seq, key_hash, hops, new_hop);
-    out.extend_from_slice(&(fields.len().min(u16::MAX as usize) as u16).to_le_bytes());
-    for (name, v) in fields.iter().take(u16::MAX as usize) {
+    wire::write_header_hops(&mut out, ts_wall, ts, seq, key_hash, hops, new_hops)?;
+    out.extend_from_slice(&field_count.to_le_bytes());
+    for (name, v) in fields {
         let (tag, scalar): (u8, Option<BinScalar>) = match v {
             WireValue::Str(s) => (wire::tag::STR, Some(BinScalar::Str(s.clone()))),
             WireValue::F64(x) => (wire::tag::F64, Some(BinScalar::F64(*x))),
@@ -893,7 +926,7 @@ fn write_binary_typed(
             WireValue::Bool(x) => (wire::tag::BOOL, Some(BinScalar::Bool(*x))),
             WireValue::Absent => (wire::tag::STR, None),
         };
-        wire::write_field(&mut out, name, tag, scalar.as_ref());
+        wire::write_field(&mut out, name, tag, scalar.as_ref())?;
     }
-    Bytes::from(out)
+    Ok(Bytes::from(out))
 }

@@ -1,0 +1,52 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "unsloth": {
+      "name": "Unsloth Studio (local)",
+      "package": "@ai-sdk/openai-compatible",
+      "settings": {
+        "baseURL": "{env:UNSLOTH_BASE_URL}",
+        "apiKey": "{env:UNSLOTH_API_KEY}"
+      },
+      "discovery": {
+        "format": "openai",
+        "path": "/v1/models"
+      }
+    }
+  },
+  "agents": {
+    "epico-fuse": {
+      "description": "Decides once per tick whether to fuse, split or hold an Epico pipeline's declared fusible edges",
+      "mode": "primary",
+      "system": "{file:./PROMPT.md}",
+      "steps": 4,
+      "permissions": [
+        {
+          "action": "*",
+          "resource": "*",
+          "effect": "deny"
+        },
+        {
+          "action": "shell",
+          "resource": "*",
+          "effect": "ask"
+        },
+        {
+          "action": "shell",
+          "resource": "epico ctl submit fuse *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "epico ctl submit split *",
+          "effect": "allow"
+        },
+        {
+          "action": "shell",
+          "resource": "epico ctl state *",
+          "effect": "allow"
+        }
+      ]
+    }
+  }
+}

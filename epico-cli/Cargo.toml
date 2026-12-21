@@ -23,17 +23,18 @@ anyhow = "1"
 # Signal handling for orchestrated runs (agent + loadgen).
 ctrlc = "3"
 
-# Temp paths for the readiness-file handshake between CLI and agent.
-tempfile = "3"
-
 # Run-directory convention. Shared with the agent/dispatcher/loadgen so the
 # folder layout is defined in exactly one place.
 epico-logger = { path = "../epico-core/logger" }
+epico-engine = { path = "../epico-engine" }
 
-# AOT precompilation — must use the same version as epico-core/master
-# so that Engine::precompile_component produces artifacts that
-# Component::deserialize_file in the agent will accept.
-wasmtime = { version = "26.0.1", features = ["cranelift", "component-model"] }
+# AOT precompilation — pinned to the workspace Wasmtime version so
+# Engine::precompile_component matches Component::deserialize_file in master.
+wasmtime.workspace = true
+
+# Build-time composition of declared `fusible:` pairs into one component
+# (glue + both halves). Library use, so no external `wac` install is needed.
+wac-graph = "0.12"
 
 # POSIX signal forwarding (SIGINT to child processes) for orchestrated runs.
 [target.'cfg(unix)'.dependencies]

@@ -1,36 +1,47 @@
-//! The collector thread's per-event accounting, accumulated WITHOUT any
-//! locking and merged into the shared telemetry exactly once at loop exit.
-//!
-//! The pre-refactor design pushed into the shared mutex under `try_lock()`
-//! per event and silently dropped the sample whenever an autoscaler's 1 ms
-//! tick held it — biasing e2e/throughput exactly when the system was
-//! busiest. The collector is the sole writer of every field it touches, so
-//! thread-local accumulation changes no semantics, only removes the loss.
+//! Collector-owned per-event accounting (lock-free, merged once at exit).
 
 use std::sync::{Arc, Mutex};
 
-use epico_logger::Logger;
 use epico_logger::error;
+use epico_logger::Logger;
 use rand::Rng;
 
 use super::live::LiveCollector;
 use super::RunTelemetry;
+use crate::envelope::TelemetryEvent;
 
-// Maximum number of raw per-event rows kept live in the collector's per-event
-// reservoir during a run. Once full, event N replaces a uniformly random slot
-// with probability CAP/N (Algorithm R), so the reservoir stays a uniform
-// sample of the whole run. This bounds RSS growth to roughly
-// EVENTS_LIVE_CAP * ~200 bytes ≈ 10 MB regardless of run duration.
-// The summary-time subsampler (EVENTS_SAMPLE_CAP) operates on this already-
-// bounded reservoir, so nothing downstream needs to change.
-pub(crate) const EVENTS_LIVE_CAP: usize = 200_000;
+pub(crate) const EVENTS_LIVE_CAP: usize = 20_000;
+pub(crate) const LATENCY_SAMPLE_CAP: usize = 50_000;
+pub(crate) const PER_STAGE_SAMPLE_CAP: usize = 4_096;
+pub(crate) const PER_REPLICA_SAMPLE_CAP: usize = 512;
+pub(crate) const MAX_STAGE_LABELS: usize = 256;
+pub(crate) const MAX_REPLICA_LABELS: usize = 2_048;
+pub(crate) const MAX_HOPS_PER_EVENT: usize = 64;
+pub(crate) const MAX_HOP_LABEL_BYTES: usize = 128;
+pub(crate) const RECV_BUCKET_CAP: usize = 3_600;
 
-/// Thread-local accumulator owned by the collector loop. `observe` per event
-/// (no lock), `merge_into` once at exit.
+fn reservoir_insert<T, R: Rng + ?Sized>(
+    samples: &mut Vec<T>,
+    seen: u64,
+    cap: usize,
+    value: T,
+    rng: &mut R,
+) {
+    if cap == 0 {
+        return;
+    }
+    if samples.len() < cap {
+        samples.push(value);
+        return;
+    }
+    let replacement = rng.gen_range(0..seen);
+    if replacement < cap as u64 {
+        samples[replacement as usize] = value;
+    }
+}
+
 pub(crate) struct CollectorStats {
     local: RunTelemetry,
-    /// Total events that reached the reservoir insertion point (not just the
-    /// ones currently stored) — the `N` of Algorithm R.
     events_seen: u64,
     rng: rand::rngs::ThreadRng,
 }
@@ -38,140 +49,169 @@ pub(crate) struct CollectorStats {
 impl CollectorStats {
     pub fn new() -> Self {
         CollectorStats {
-            local:       RunTelemetry::default(),
+            local: RunTelemetry::default(),
             events_seen: 0,
-            rng:         rand::thread_rng(),
+            rng: rand::thread_rng(),
         }
     }
 
-    /// Account one finished event (already parsed; EOS markers are filtered
-    /// by the caller). No-op when the event carries no usable
-    /// `bench_ts_wall` or its clock reads ahead of ours.
-    ///
-    /// `live` is folded from the SAME parsed hop list rather than from a second
-    /// walk of the JSON: the live per-edge windows and the summary-time
-    /// reservoir want different shapes of the same data, and re-deriving the
-    /// hops for the second consumer would put a second parse on the hot path.
-    /// `bytes` is the frame size, which the caller already holds and which
-    /// nothing downstream of the envelope can recover.
+    /// Account one finished event (decoded directly from binary header or JSON
+    /// with zero `serde_json::Value` allocation on the binary path).
     pub fn observe(
         &mut self,
-        recv_ts: f64,
-        test_start: f64,
-        ev: &serde_json::Value,
-        bytes: usize,
+        recv_wall_ts: f64,
+        mono_t_s: f64,
+        ev: Option<TelemetryEvent>,
         live: &mut LiveCollector,
     ) {
-        let bench_ts = match ev["bench_ts_wall"].as_f64() {
-            Some(v) if recv_ts > v => v,
-            _ => return,
-        };
-        let lat_ms = (recv_ts - bench_ts) * 1000.0;
-        let bucket = recv_ts as u64; // absolute second
+        let bucket = recv_wall_ts as u64;
+        self.local.terminal_arrivals = self.local.terminal_arrivals.saturating_add(1);
+        *self.local.recv_per_second.entry(bucket).or_default() += 1;
+        if self.local.recv_per_second.len() > RECV_BUCKET_CAP {
+            if let Some(oldest) = self.local.recv_per_second.keys().copied().min() {
+                self.local.recv_per_second.remove(&oldest);
+            }
+        }
 
-        // Parse hops once into a plain Vec so the accounting below never
-        // re-walks the JSON.
-        let mut hops_vec: Vec<(String, f64, f64)> = Vec::new();
-        if let Some(hops) = ev.get("bench_hops").and_then(|v| v.as_array()) {
-            hops_vec.reserve(hops.len());
-            for hop in hops {
-                let arr = match hop.as_array() { Some(a) => a, None => continue };
-                if arr.len() < 3 { continue; }
-                let name = match arr[0].as_str() { Some(n) => n, None => continue };
-                let enter = match arr[1].as_f64() { Some(v) => v, None => continue };
-                let exit  = match arr[2].as_f64() { Some(v) => v, None => continue };
-                if exit >= enter {
-                    hops_vec.push((name.to_string(), enter, exit));
+        let Some(ev) = ev else {
+            self.local.latency_missing_metadata =
+                self.local.latency_missing_metadata.saturating_add(1);
+            return;
+        };
+
+        let mut hops_vec: Vec<(String, f64, f64)> =
+            Vec::with_capacity(ev.hops.len().min(MAX_HOPS_PER_EVENT));
+        for (name, enter, exit) in ev.hops.into_iter().take(MAX_HOPS_PER_EVENT) {
+            if name.len() <= MAX_HOP_LABEL_BYTES
+                && enter.is_finite()
+                && exit.is_finite()
+                && exit >= enter
+            {
+                hops_vec.push((name, enter, exit));
+            }
+        }
+
+        for (name, enter, exit) in &hops_vec {
+            let res_ms = (exit - enter) * 1000.0;
+            let base = name.split('#').next().unwrap_or(name);
+            if let Some(seen) = self.local.per_stage_count.get_mut(base) {
+                *seen = seen.saturating_add(1);
+                let n = *seen;
+                if let Some(samples) = self.local.per_stage_latency_ms.get_mut(base) {
+                    reservoir_insert(samples, n, PER_STAGE_SAMPLE_CAP, res_ms, &mut self.rng);
+                }
+            } else if self.local.per_stage_count.len() < MAX_STAGE_LABELS {
+                self.local.per_stage_count.insert(base.to_string(), 1);
+                self.local
+                    .per_stage_latency_ms
+                    .insert(base.to_string(), vec![res_ms]);
+            } else {
+                self.local.dropped_stage_labels =
+                    self.local.dropped_stage_labels.saturating_add(1);
+            }
+
+            if name.contains('#') {
+                if let Some(seen) = self.local.per_replica_count.get_mut(name) {
+                    *seen = seen.saturating_add(1);
+                    let n = *seen;
+                    if let Some(samples) = self.local.per_replica_latency_ms.get_mut(name) {
+                        reservoir_insert(
+                            samples,
+                            n,
+                            PER_REPLICA_SAMPLE_CAP,
+                            res_ms,
+                            &mut self.rng,
+                        );
+                    }
+                } else if self.local.per_replica_count.len() < MAX_REPLICA_LABELS {
+                    self.local.per_replica_count.insert(name.clone(), 1);
+                    self.local
+                        .per_replica_latency_ms
+                        .insert(name.clone(), vec![res_ms]);
+                } else {
+                    self.local.dropped_replica_labels =
+                        self.local.dropped_replica_labels.saturating_add(1);
                 }
             }
         }
 
-        // Ingress wait: `enter_ts[stage 0] - bench_ts_wall`. Computed here
-        // (rather than at summary time from per_event_log) so it tracks the
-        // full event population in lockstep with `e2e_ms`, not the reservoir
-        // subsample — same sampling regime, same n, directly comparable
-        // percentiles. Negative values are dropped defensively (clock skew
-        // between processes can produce them in rare cases).
-        let ingress_wait_ms = hops_vec.first().map(|(_, enter, _)| {
-            (enter - bench_ts) * 1000.0
-        }).filter(|v| *v >= 0.0);
-
-        self.local.e2e_ms.push(lat_ms);
-        if let Some(w) = ingress_wait_ms {
-            self.local.ingress_wait_ms.push(w);
-        }
-        *self.local.recv_per_second.entry(bucket).or_default() += 1;
-
-        // Per-stage latencies and counts. Hop names carry a `#replica`
-        // suffix since replica-tagged hops landed; strip it here so
-        // per_stage_* keys stay bare stage names (analyze scripts
-        // unchanged), and aggregate the full label separately for the
-        // per_replica block.
-        for (name, enter, exit) in &hops_vec {
-            let res_ms = (exit - enter) * 1000.0;
-            let base = name.split('#').next().unwrap_or(name);
-            self.local.per_stage_latency_ms
-                .entry(base.to_string())
-                .or_default()
-                .push(res_ms);
-            *self.local.per_stage_count
-                .entry(base.to_string())
-                .or_default() += 1;
-            if name.contains('#') {
-                self.local.per_replica_latency_ms
-                    .entry(name.clone())
-                    .or_default()
-                    .push(res_ms);
-                *self.local.per_replica_count
-                    .entry(name.clone())
-                    .or_default() += 1;
+        let e2e_ms = match ev.ts_wall {
+            Some(value) if value.is_finite() && recv_wall_ts > value => {
+                Some((recv_wall_ts - value) * 1000.0)
             }
-        }
+            Some(_) => {
+                self.local.latency_invalid_metadata =
+                    self.local.latency_invalid_metadata.saturating_add(1);
+                None
+            }
+            None => {
+                self.local.latency_missing_metadata =
+                    self.local.latency_missing_metadata.saturating_add(1);
+                None
+            }
+        };
 
-        // Per-event raw row. recv_t_s is normalized to the run's start so
-        // Python can bin without knowing wall-clock zero; hops keep raw
-        // wall-clock timestamps (Python differences them per segment).
-        // Algorithm R keeps the log a uniform, bounded sample of the whole
-        // run; the reservoir is unordered — summary time sorts by recv_t_s.
-        let recv_t_s = recv_ts - test_start;
+        live.observe(mono_t_s, &hops_vec, e2e_ms);
 
-        // Live windows, folded before `hops_vec` is moved into the reservoir
-        // below. This is deliberately NOT derived from `per_event_log` at
-        // summary time the way `inter_stage` is: that log is a reservoir
-        // sample, uniform over the whole run, and so cannot answer "what is
-        // this edge doing right now" no matter how it is post-processed.
-        live.observe(
-            recv_t_s,
-            &hops_vec,
-            bytes,
-            ev.get("bench_key_hash").and_then(|v| v.as_u64()),
+        let Some(lat_ms) = e2e_ms else {
+            return;
+        };
+        let bench_ts = ev.ts_wall.unwrap();
+
+        self.local.latency_eligible = self.local.latency_eligible.saturating_add(1);
+        reservoir_insert(
+            &mut self.local.e2e_ms,
+            self.local.latency_eligible,
+            LATENCY_SAMPLE_CAP,
+            lat_ms,
+            &mut self.rng,
         );
-        self.events_seen += 1;
-        if self.local.per_event_log.len() < EVENTS_LIVE_CAP {
-            self.local.per_event_log.push((recv_t_s, lat_ms, hops_vec));
-        } else {
-            let j = self.rng.gen_range(0..self.events_seen) as usize;
-            if j < EVENTS_LIVE_CAP {
-                self.local.per_event_log[j] = (recv_t_s, lat_ms, hops_vec);
-            }
+
+        let ingress_wait_ms = hops_vec
+            .first()
+            .map(|(_, enter, _)| (enter - bench_ts) * 1000.0)
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        if let Some(wait_ms) = ingress_wait_ms {
+            let seen = self.local.ingress_wait_samples_seen.saturating_add(1);
+            self.local.ingress_wait_samples_seen = seen;
+            reservoir_insert(
+                &mut self.local.ingress_wait_ms,
+                seen,
+                LATENCY_SAMPLE_CAP,
+                wait_ms,
+                &mut self.rng,
+            );
         }
+
+        self.events_seen += 1;
+        reservoir_insert(
+            &mut self.local.per_event_log,
+            self.events_seen,
+            EVENTS_LIVE_CAP,
+            (mono_t_s, lat_ms, hops_vec),
+            &mut self.rng,
+        );
     }
 
-    /// Move the accumulated stats into the shared telemetry. The collector
-    /// is the sole writer of every field assigned here, so this is a move,
-    /// not a merge. `run_agent` joins the collector thread before building
-    /// the summary, so the summary always sees the merged state.
     pub fn merge_into(mut self, telemetry: &Arc<Mutex<RunTelemetry>>, log: &Logger) {
         match telemetry.lock() {
             Ok(mut tel) => {
-                tel.e2e_ms                 = std::mem::take(&mut self.local.e2e_ms);
-                tel.ingress_wait_ms        = std::mem::take(&mut self.local.ingress_wait_ms);
-                tel.recv_per_second        = std::mem::take(&mut self.local.recv_per_second);
-                tel.per_stage_latency_ms   = std::mem::take(&mut self.local.per_stage_latency_ms);
-                tel.per_stage_count        = std::mem::take(&mut self.local.per_stage_count);
-                tel.per_replica_latency_ms = std::mem::take(&mut self.local.per_replica_latency_ms);
-                tel.per_replica_count      = std::mem::take(&mut self.local.per_replica_count);
-                tel.per_event_log          = std::mem::take(&mut self.local.per_event_log);
+                tel.e2e_ms = std::mem::take(&mut self.local.e2e_ms);
+                tel.ingress_wait_ms = std::mem::take(&mut self.local.ingress_wait_ms);
+                tel.ingress_wait_samples_seen = self.local.ingress_wait_samples_seen;
+                tel.terminal_arrivals = self.local.terminal_arrivals;
+                tel.latency_eligible = self.local.latency_eligible;
+                tel.latency_missing_metadata = self.local.latency_missing_metadata;
+                tel.latency_invalid_metadata = self.local.latency_invalid_metadata;
+                tel.dropped_stage_labels = self.local.dropped_stage_labels;
+                tel.dropped_replica_labels = self.local.dropped_replica_labels;
+                tel.recv_per_second = std::mem::take(&mut self.local.recv_per_second);
+                tel.per_stage_latency_ms = std::mem::take(&mut self.local.per_stage_latency_ms);
+                tel.per_stage_count = std::mem::take(&mut self.local.per_stage_count);
+                tel.per_replica_latency_ms =
+                    std::mem::take(&mut self.local.per_replica_latency_ms);
+                tel.per_replica_count = std::mem::take(&mut self.local.per_replica_count);
+                tel.per_event_log = std::mem::take(&mut self.local.per_event_log);
             }
             Err(_) => error!(log, "telemetry mutex poisoned; collector stats lost"),
         }

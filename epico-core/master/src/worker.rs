@@ -5,9 +5,9 @@
 //! signal readiness back to dispatcher.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 use bytes::Bytes;
 use wasmtime::component::types::ComponentItem;
@@ -27,16 +27,12 @@ use crate::host::HostState;
 use crate::spsc::{EdgeIn, EdgeOut};
 use crate::telemetry::live::{StageTiming, TimingAccum};
 
-/// Events between two flushes of the worker's local [`TimingAccum`] into the
-/// stage's shared counters. Small enough that a controller reading once per
-/// second never sees stale timing, large enough that the atomic traffic is
-/// negligible against the per-event work.
-const TIMING_FLUSH_EVENTS: u64 = 64;
+/// Upper bound on events buffered locally before flushing [`TimingAccum`] into
+/// shared stage counters. Together with [`TIMING_FLUSH_INTERVAL`], bounds both
+/// atomic traffic at high rate and staleness at low rate.
+const TIMING_FLUSH_EVENTS_MAX: u64 = 4096;
 
-/// Upper bound on how long a partial window may sit unpublished. At low event
-/// rates 64 events can span many seconds, which would starve the controller of
-/// exactly the diagnostic it needs; the deadline is checked against the
-/// per-event `Instant` the loop already takes, so it costs no extra clock read.
+/// Upper bound on how long a partial timing window may sit unpublished.
 const TIMING_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// One logical stage's live instance inside a worker: its own `Store`, its own
@@ -61,18 +57,58 @@ struct StageInstance {
     /// their ORIGINAL logical names — the morph is visible in the data without
     /// any collector or summary change.
     hop_label:    String,
+    /// The hops one call of this instance emits, in order. `[hop_label]` for
+    /// an ordinary half; one label per logical half for a composed fused
+    /// component, whose single call runs them all.
+    hop_labels:   Vec<String>,
     /// Reused across events so the hot loop allocates nothing for results.
     results:      Vec<Val>,
     typed:        Option<Box<dyn crate::typed::PreparedDispatch>>,
 }
 
-/// One half's post-call output: the lifted values plus its hop timestamps.
+/// One call's post-call output: the lifted values. Its hop timestamps go
+/// straight into the caller's reusable hop buffer.
 struct HalfOutput {
-    event_val:  Val,
-    bench_val:  Val,
-    enter:      f64,
-    exit:       f64,
-    latency_us: u64,
+    event_val: Val,
+    bench_val: Val,
+    wasm_ns: u64,
+}
+
+/// Split one host-timed call into one `(enter, exit)` window per hop label,
+/// at the `fuse-trace.boundary` times the call recorded. An ordinary component
+/// records no marks and yields exactly one window.
+fn push_hop_windows(
+    hops: &mut Vec<(f64, f64)>,
+    labels: usize,
+    enter: f64,
+    exit: f64,
+    marks: &[f64],
+) -> anyhow::Result<()> {
+    if marks.len() + 1 != labels {
+        anyhow::bail!(
+            "component reported {} half boundaries for {} logical stages",
+            marks.len(),
+            labels
+        );
+    }
+    let mut start = enter;
+    for &mark in marks {
+        hops.push((start, mark));
+        start = mark;
+    }
+    hops.push((start, exit));
+    Ok(())
+}
+
+/// The benchmark context is an observation supplied and owned by the host.
+/// Guests may inspect it, but their returned copy is ABI compatibility data,
+/// not authority to rewrite timestamps, sequence identity, or hop history.
+fn keep_host_benchmark_context(
+    event_val: Val,
+    _guest_bench_val: Val,
+    host_bench_val: &Val,
+) -> (Val, Val) {
+    (event_val, host_bench_val.clone())
 }
 
 impl StageInstance {
@@ -86,34 +122,48 @@ impl StageInstance {
     /// `post_return` is only legal after a SUCCESSFUL call, so the error path
     /// returns before it (calling it after a failed call panics inside
     /// wasmtime).
-    fn call(&mut self, ev: Val, bench: Val) -> anyhow::Result<HalfOutput> {
+    fn call(
+        &mut self,
+        ev: Val,
+        bench: Val,
+        hops: &mut Vec<(f64, f64)>,
+    ) -> anyhow::Result<HalfOutput> {
         // `Func::call` requires the result slice length to equal the function's
         // declared result count; earlier iterations may have grown it.
         self.results.truncate(self.result_types.len());
         // Fresh CPU budget per half: a runaway guest traps instead of pinning
         // this worker thread, and a fused chain of two halves gets two budgets
         // rather than one shared one.
-        self.store.set_epoch_deadline(crate::host::MAX_CALL_EPOCH_TICKS);
+        self.store.set_epoch_deadline(crate::host::max_call_epoch_ticks());
 
-        let enter = now_secs_f64();
-        let t0    = Instant::now();
-        self.process_fn.call(&mut self.store, &[ev, bench], &mut self.results)?;
-        let exit       = now_secs_f64();
-        let latency_us = t0.elapsed().as_micros() as u64;
-
-        // The WIT signature is `process-event(...) -> tuple<event, bench-ctx>`,
-        // which wasmtime exposes as ONE result of `Type::Tuple`. Fall back to
-        // results[0] verbatim if a future WIT returns the event directly.
+        self.store.data_mut().fuse_marks.clear();
+        let enter = epico_logger::wall_now();
+        let t0 = Instant::now();
+        self.process_fn
+            .call(&mut self.store, &[ev, bench], &mut self.results)?;
         let (event_val, bench_val) = match (self.results.first(), self.result_types.first()) {
             (Some(Val::Tuple(elems)), Some(Type::Tuple(_))) if elems.len() >= 2 => {
                 (elems[0].clone(), elems[1].clone())
             }
             (Some(v), _) => (v.clone(), Val::Bool(false)),
-            (None, _)    => (Val::Bool(false), Val::Bool(false)),
+            (None, _) => (Val::Bool(false), Val::Bool(false)),
         };
 
-        let _ = self.process_fn.post_return(&mut self.store);
-        Ok(HalfOutput { event_val, bench_val, enter, exit, latency_us })
+        self.process_fn.post_return(&mut self.store)?;
+        let wasm_ns = t0.elapsed().as_nanos() as u64;
+        let exit = epico_logger::wall_now();
+        push_hop_windows(
+            hops,
+            self.hop_labels.len(),
+            enter,
+            exit,
+            &self.store.data().fuse_marks,
+        )?;
+        Ok(HalfOutput {
+            event_val,
+            bench_val,
+            wasm_ns,
+        })
     }
 
     /// Output field layout for encoding. Some stages declare no distinct output
@@ -127,15 +177,67 @@ impl StageInstance {
 // Worker handle
 // ---------------------------------------------------------------------------
 
+pub(crate) const WORKER_STARTING: u8 = 0;
+pub(crate) const WORKER_READY: u8 = 1;
+pub(crate) const WORKER_START_FAILED: u8 = 2;
+
+/// Fail-closed worker boot state. Any return or panic before `mark_ready`
+/// changes STARTING to FAILED; after initialization succeeds, dropping the
+/// guard leaves READY intact.
+struct WorkerStartupGuard {
+    state: Arc<AtomicU8>,
+}
+
+impl WorkerStartupGuard {
+    fn new(state: Arc<AtomicU8>) -> Self {
+        Self { state }
+    }
+
+    fn mark_ready(&mut self) {
+        self.state.store(WORKER_READY, Ordering::Release);
+    }
+}
+
+impl Drop for WorkerStartupGuard {
+    fn drop(&mut self) {
+        let _ = self.state.compare_exchange(
+            WORKER_STARTING,
+            WORKER_START_FAILED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+}
+
 pub(crate) struct WorkerHandle {
-    _handle:    std::thread::JoinHandle<()>,
+    handle:     Option<std::thread::JoinHandle<()>>,
     pub drain_flag: Arc<AtomicBool>,
-    pub done:       Arc<AtomicBool>,
+    startup:    Arc<AtomicU8>,
     /// Mesh column / hop-label index owned by this worker for its whole life.
     /// The autoscaler reclaims it into its free-list only after `done` is set,
     /// so two live workers can never share an index — required by the SPSC
     /// mesh contract (one consumer per ring) and by per-replica telemetry.
     pub replica_idx: usize,
+}
+
+impl WorkerHandle {
+    pub fn is_finished(&self) -> bool {
+        self.handle.as_ref().map(|handle| handle.is_finished()).unwrap_or(true)
+    }
+
+    /// Join a worker only after `is_finished`; consuming the OS thread handle
+    /// is the ownership-release point for its replica/mesh index.
+    pub fn join_finished(&mut self) -> std::thread::Result<()> {
+        self.handle.take().expect("worker joined exactly once").join()
+    }
+
+    pub fn is_ready(&self) -> bool {
+        self.startup.load(Ordering::Acquire) == WORKER_READY
+    }
+
+    pub fn startup_failed(&self) -> bool {
+        self.startup.load(Ordering::Acquire) == WORKER_START_FAILED
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -146,58 +248,85 @@ pub(crate) struct WorkerHandle {
 /// cached InstancePre)`. One entry for an ordinary stage; N for a fused one.
 pub(crate) type WorkerChain = Vec<(String, Arc<InstancePre<HostState>>)>;
 
-pub(crate) fn spawn_worker(
-    stage:          &PipelineStage,
-    replica_idx:    usize,
-    in_endpoint:    &str,
-    output_specs:   Vec<OutputSpec>,
-    input_edge:     Option<EdgeIn>,
-    credit_window:  u32,
-    engine:         &Engine,
-    chain:          &WorkerChain,
-    heartbeat:      &Arc<AtomicU64>,
-    avg_latency_us: &Arc<AtomicU64>,
-    decision_ts:    f64,
-    worker_ctx:     zmq::Context,
-    event_format:   String,
-    barrier:        Arc<StageEosBarrier>,
-    stage_stop:     Arc<AtomicBool>,
-    // This stage's shared timing block, written by every replica. Mirrors the
-    // `live_replicas` pattern: the worker owns the measurement, a reader that
-    // keeps its own cursor owns the sampling rate. See `telemetry::live`.
-    timing:         Arc<StageTiming>,
-    log:            Logger,
-) -> WorkerHandle {
-    let stage_clone       = stage.clone();
-    let in_ep             = in_endpoint.to_string();
-    let engine_clone      = engine.clone();
-    let chain_clone       = chain.clone();
-    let heartbeat_clone   = heartbeat.clone();
-    let avg_lat_clone     = avg_latency_us.clone();
-    let drain_flag        = Arc::new(AtomicBool::new(false));
-    let drain_clone       = drain_flag.clone();
-    let done              = Arc::new(AtomicBool::new(false));
-    let done_clone        = done.clone();
+pub(crate) struct WorkerSpawnArgs<'a> {
+    pub stage: &'a PipelineStage,
+    pub replica_idx: usize,
+    pub in_endpoint: &'a str,
+    pub output_specs: Vec<OutputSpec>,
+    pub input_edge: Option<EdgeIn>,
+    pub credit_window: u32,
+    pub engine: &'a Engine,
+    pub chain: &'a WorkerChain,
+    pub decision_ts: f64,
+    pub worker_ctx: Option<zmq::Context>,
+    pub event_format: String,
+    pub barrier: Arc<StageEosBarrier>,
+    pub stage_stop: Arc<AtomicBool>,
+    pub timing: Arc<StageTiming>,
+    pub telemetry: Arc<std::sync::Mutex<crate::telemetry::RunTelemetry>>,
+    pub log: Logger,
+}
 
+pub(crate) fn spawn_worker(args: WorkerSpawnArgs<'_>) -> WorkerHandle {
+    let stage_clone = args.stage.clone();
+    let replica_idx = args.replica_idx;
+    let in_ep = args.in_endpoint.to_string();
+    let engine_clone = args.engine.clone();
+    let chain_clone = args.chain.clone();
+    let drain_flag = Arc::new(AtomicBool::new(false));
+    let drain_clone = drain_flag.clone();
+    let startup = Arc::new(AtomicU8::new(WORKER_STARTING));
+    let startup_clone = startup.clone();
+    let output_specs = args.output_specs;
+    let input_edge = args.input_edge;
+    let credit_window = args.credit_window;
+    let decision_ts = args.decision_ts;
+    let worker_ctx = args.worker_ctx;
+    let event_format = args.event_format;
+    let barrier = args.barrier;
+    let stage_stop = args.stage_stop;
+    let timing = args.timing;
+    let telemetry = args.telemetry;
+    let log = args.log;
     let handle = std::thread::spawn(move || {
+        let mut startup_guard = WorkerStartupGuard::new(startup_clone);
         run_wasm_worker(
-            stage_clone, replica_idx, in_ep, output_specs, input_edge, credit_window,
-            engine_clone, chain_clone,
-            heartbeat_clone, avg_lat_clone,
-            drain_clone, stage_stop, decision_ts, worker_ctx, event_format, barrier, timing, log,
+            stage_clone,
+            replica_idx,
+            in_ep,
+            output_specs,
+            input_edge,
+            credit_window,
+            engine_clone,
+            chain_clone,
+            drain_clone,
+            stage_stop,
+            decision_ts,
+            worker_ctx,
+            event_format,
+            barrier,
+            timing,
+            telemetry,
+            log,
+            &mut startup_guard,
         );
-        done_clone.store(true, Ordering::Relaxed);
     });
 
-    WorkerHandle { _handle: handle, drain_flag, done, replica_idx }
+    WorkerHandle { handle: Some(handle), drain_flag, startup, replica_idx }
 }
 
 /// One of a stage's out-edges, resolved for a specific replica: either an
 /// in-process queue handle or a zmq endpoint to connect a PUSH socket to.
 /// The autoscaler builds one per successor, in `succs()` order.
 pub(crate) enum OutputSpec {
-    Queue(EdgeOut),
-    Zmq(String),
+    Queue {
+        edge: EdgeOut,
+        counter: crate::telemetry::physical::PhysicalEdgeHandle,
+    },
+    Zmq {
+        addr: String,
+        counter: crate::telemetry::physical::PhysicalEdgeHandle,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -219,45 +348,46 @@ enum WorkerInput {
         /// iteration before the socket is touched again.
         pending: VecDeque<Bytes>,
     },
-    #[allow(dead_code)]
     Queue(EdgeIn),
 }
 
 impl WorkerInput {
-    /// Next event, or `None` when the worker should exit (drain raised, or the
-    /// input is gone). Encapsulates batch-unpacking on the zmq path and the
-    /// blocking pop on the queue path. Identical receive semantics to the old
-    /// inline loop: drain is checked first, then buffered batch events, then
-    /// the socket; an `EAGAIN` recv timeout retries, a hard error exits.
-    fn next_event(&mut self, drain: &AtomicBool, stop: &AtomicBool) -> Option<Bytes> {
+    fn unpack_frames(frames: Vec<Vec<u8>>, pending: &mut VecDeque<Bytes>) -> Option<Bytes> {
+        let start = if !frames.is_empty() && frames[0].is_empty() {
+            1
+        } else {
+            0
+        };
+        let mut iter = frames.into_iter().skip(start);
+        let first = iter.next()?;
+        for extra in iter {
+            if !extra.is_empty() {
+                pending.push_back(Bytes::from(extra));
+            }
+        }
+        Some(Bytes::from(first))
+    }
+
+    fn next_event(
+        &mut self,
+        drain: &AtomicBool,
+        stop: &AtomicBool,
+        drain_to_empty: bool,
+    ) -> Option<Bytes> {
         match self {
             WorkerInput::Zmq { dealer, pending } => loop {
                 if drain.load(Ordering::Relaxed) {
-                    // Flush work this worker has already accepted before
-                    // exiting: buffered batch events first, then whatever sits
-                    // in the socket buffer (non-blocking). Previously a raised
-                    // drain discarded both — the zmq flavor of the 1.6 leak.
                     if let Some(ev) = pending.pop_front() {
                         return Some(ev);
                     }
                     match dealer.recv_multipart(zmq::DONTWAIT) {
                         Ok(frames) => {
-                            let start =
-                                if !frames.is_empty() && frames[0].is_empty() { 1 } else { 0 };
-                            let mut iter = frames.into_iter().skip(start);
-                            match iter.next() {
-                                Some(first) => {
-                                    for extra in iter {
-                                        if !extra.is_empty() {
-                                            pending.push_back(Bytes::from(extra));
-                                        }
-                                    }
-                                    return Some(Bytes::from(first));
-                                }
-                                None => continue,
+                            if let Some(first) = Self::unpack_frames(frames, pending) {
+                                return Some(first);
                             }
+                            continue;
                         }
-                        Err(_) => return None, // EAGAIN: socket empty — done
+                        Err(_) => return None,
                     }
                 }
                 if let Some(ev) = pending.pop_front() {
@@ -265,28 +395,16 @@ impl WorkerInput {
                 }
                 match dealer.recv_multipart(0) {
                     Ok(frames) => {
-                        let start = if !frames.is_empty() && frames[0].is_empty() { 1 } else { 0 };
-                        let mut iter = frames.into_iter().skip(start);
-                        match iter.next() {
-                            Some(first) => {
-                                for extra in iter {
-                                    if !extra.is_empty() {
-                                        pending.push_back(Bytes::from(extra));
-                                    }
-                                }
-                                return Some(Bytes::from(first));
-                            }
-                            None => continue,
+                        if let Some(first) = Self::unpack_frames(frames, pending) {
+                            return Some(first);
                         }
+                        continue;
                     }
                     Err(zmq::Error::EAGAIN) => continue,
-                    Err(_)                  => return None,
+                    Err(_) => return None,
                 }
             },
-            // The zmq arm needs no `stop` case: a draining worker sends no more
-            // credit refills, so the dispatcher stops feeding it and the
-            // DONTWAIT recv above returns EAGAIN within one window.
-            WorkerInput::Queue(edge) => edge.pop(drain, stop),
+            WorkerInput::Queue(edge) => edge.pop(drain, stop, drain_to_empty),
         }
     }
 
@@ -308,24 +426,81 @@ impl WorkerInput {
 
 /// Where a worker sends its output events.
 enum WorkerOutput {
-    Zmq { pusher: zmq::Socket },
-    #[allow(dead_code)]
-    Queue(EdgeOut),
+    Zmq {
+        pusher: zmq::Socket,
+        counter: crate::telemetry::physical::PhysicalEdgeHandle,
+    },
+    Queue {
+        edge: EdgeOut,
+        counter: crate::telemetry::physical::PhysicalEdgeHandle,
+    },
+}
+
+/// Forward an EOS marker directly from the autoscaler when a finishing stage
+/// has 0 live workers left (scale-to-zero drain race).
+pub(crate) fn forward_eos_direct(
+    output_specs: Vec<OutputSpec>,
+    worker_ctx: Option<zmq::Context>,
+    marker: Bytes,
+) -> bool {
+    let mut outputs = Vec::with_capacity(output_specs.len());
+    for spec in output_specs {
+        match spec {
+            OutputSpec::Queue { edge, counter } => {
+                outputs.push(WorkerOutput::Queue { edge, counter });
+            }
+            OutputSpec::Zmq { addr, counter } => {
+                let Some(ctx) = worker_ctx.as_ref() else {
+                    return false;
+                };
+                let Ok(pusher) = ctx.socket(zmq::PUSH) else {
+                    return false;
+                };
+                pusher.set_sndhwm(1000).ok();
+                if pusher.connect(&addr).is_err() {
+                    return false;
+                }
+                outputs.push(WorkerOutput::Zmq { pusher, counter });
+            }
+        }
+    }
+    send_all_control(&outputs, marker, &crate::supervisor::SHUTDOWN)
 }
 
 impl WorkerOutput {
     /// Forward one event downstream. On the zmq path this is a PUSH; on the
     /// queue path it's a bounded enqueue that applies backpressure (and returns
     /// early if `drain` is raised mid-wait).
-    fn send(&self, bytes: Bytes, drain: &AtomicBool) {
+    fn send(&self, bytes: Bytes, drain: &AtomicBool) -> bool {
         match self {
-            WorkerOutput::Zmq { pusher } => {
-                let _ = pusher.send(bytes.as_ref(), 0);
+            WorkerOutput::Zmq { pusher, counter } => {
+                let len = bytes.len();
+                let sent = pusher.send(bytes.as_ref(), 0).is_ok();
+                if sent { counter.record_success(len); }
+                sent
             }
-            WorkerOutput::Queue(edge) => {
-                edge.push(bytes, drain);
+            WorkerOutput::Queue { edge, counter } => {
+                let len = bytes.len();
+                let sent = edge.push(bytes, drain);
+                if sent { counter.record_success(len); }
+                sent
             }
         }
+    }
+
+    fn send_control(&self, bytes: Bytes, drain: &AtomicBool) -> bool {
+        let len = bytes.len();
+        let sent = match self {
+            WorkerOutput::Zmq { pusher, .. } => pusher.send(bytes.as_ref(), 0).is_ok(),
+            WorkerOutput::Queue { edge, .. } => edge.push(bytes, drain),
+        };
+        if sent {
+            match self {
+                WorkerOutput::Zmq { counter, .. }
+                | WorkerOutput::Queue { counter, .. } => counter.record_control_success(len),
+            }
+        }
+        sent
     }
 }
 
@@ -335,14 +510,30 @@ impl WorkerOutput {
 /// is never copied, so a K-way fan-out costs K sends, not K serializations.
 /// The last output takes the original handle so a linear stage (K = 1) does
 /// exactly one send with no clone at all.
-fn send_all(outs: &[WorkerOutput], bytes: Bytes, drain: &AtomicBool) {
+fn send_all(outs: &[WorkerOutput], bytes: Bytes, drain: &AtomicBool) -> bool {
     match outs.split_last() {
-        None => {}
+        None => false,
         Some((last, rest)) => {
             for o in rest {
-                o.send(bytes.clone(), drain);
+                if !o.send(bytes.clone(), drain) {
+                    return false;
+                }
             }
-            last.send(bytes, drain);
+            last.send(bytes, drain)
+        }
+    }
+}
+
+fn send_all_control(outs: &[WorkerOutput], bytes: Bytes, drain: &AtomicBool) -> bool {
+    match outs.split_last() {
+        None => false,
+        Some((last, rest)) => {
+            for output in rest {
+                if !output.send_control(bytes.clone(), drain) {
+                    return false;
+                }
+            }
+            last.send_control(bytes, drain)
         }
     }
 }
@@ -351,44 +542,46 @@ fn send_all(outs: &[WorkerOutput], bytes: Bytes, drain: &AtomicBool) {
 // Event loop
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn run_wasm_worker(
-    stage:          PipelineStage,
-    replica_idx:    usize,
-    in_endpoint:    String,
-    output_specs:   Vec<OutputSpec>,
-    input_edge:     Option<EdgeIn>,
-    credit_window:  u32,
-    engine:         Engine,
-    chain_pres:     WorkerChain,
-    heartbeat:      Arc<AtomicU64>,
-    avg_latency_us: Arc<AtomicU64>,
-    drain_flag:     Arc<AtomicBool>,
-    // The stage-level hard-retirement flag, shared with every sibling replica
-    // and with the autoscaler. See `EdgeIn::pop` for why it differs from
-    // `drain_flag` on the shared MPMC ring.
-    stage_stop:     Arc<AtomicBool>,
-    decision_ts:    f64,
-    worker_ctx:     zmq::Context,
-    event_format:   String,
-    barrier:        Arc<StageEosBarrier>,
-    timing:         Arc<StageTiming>,
-    log:            Logger,
+    stage: PipelineStage,
+    replica_idx: usize,
+    in_endpoint: String,
+    output_specs: Vec<OutputSpec>,
+    input_edge: Option<EdgeIn>,
+    credit_window: u32,
+    engine: Engine,
+    chain_pres: WorkerChain,
+    drain_flag: Arc<AtomicBool>,
+    stage_stop: Arc<AtomicBool>,
+    decision_ts: f64,
+    worker_ctx: Option<zmq::Context>,
+    event_format: String,
+    barrier: Arc<StageEosBarrier>,
+    timing: Arc<StageTiming>,
+    telemetry: Arc<std::sync::Mutex<crate::telemetry::RunTelemetry>>,
+    log: Logger,
+    startup: &mut WorkerStartupGuard,
 ) {
+    let fail = |phase: &str, message: String| {
+        crate::telemetry::fail_run(&telemetry, &stage.name, phase, message);
+    };
     let spawn_ts   = decision_ts;
     // Physical-stage label, for logs and refill payloads. Per-EVENT telemetry
     // labels are per-half and live on each `StageInstance` — a fused worker
     // emits one hop per logical stage, under the logical stage's own name.
     let hop_label = format!("{}#{}", stage.name, replica_idx);
-    let fused     = chain_pres.len() > 1;
+    // Host-chained fusion: N components called back to back by this worker.
+    // Composed fusion: one build-time composed component that runs every half
+    // itself and reports the half boundaries through `fuse-trace`.
+    let chained   = chain_pres.len() > 1;
+    let composed  = stage.is_fused() && !chained;
 
-    // Output sends must never abort: an event that reaches the output side has
-    // already been consumed from the input, so dropping it because OUR drain
-    // flag happened to be raised while the downstream edge was momentarily
-    // full would leak it. Blocking here cannot wedge shutdown — worker threads
-    // die with the process, and a blocked mesh push registers in the edge's
-    // occupancy signal so the downstream autoscaler respawns a consumer.
-    let never_drain = AtomicBool::new(false);
-
+    // Output sends block under ordinary backpressure. Hard stage retirement
+    // may cancel a blocked enqueue so topology shutdown stays bounded, but
+    // that cancellation is an explicit delivery failure: every call site
+    // records `send`/`send.control`, fails the run, and forbids the morph from
+    // committing a replacement generation.
     // Native-bypass experiment mode (`EPICO_NATIVE_STAGE`):
     //   "passthrough" — forward the input bytes untouched: no JSON parse, no
     //                   hop append. Measures transport + recv/push plumbing
@@ -415,84 +608,72 @@ fn run_wasm_worker(
         info!(log, "NATIVE BYPASS ACTIVE — wasm is not being called", mode = m);
     }
 
-    // First wall-clock read in this worker thread. Used to bound the gap
-    // between `decision_ts` (captured in the autoscaler before
-    // `std::thread::spawn`) and the moment this thread actually started
-    // running. That gap is the OS scheduler's contribution to cold start.
-    let thread_entry_ts = now_secs_f64();
+    let thread_entry_ts = epico_logger::wall_now();
     let spawn_to_thread_ms = (thread_entry_ts - spawn_ts) * 1000.0;
     let start_time = Instant::now();
-    let rid: u64   = rand::random();
-    let rid_str    = format!("{:016x}", rid);
+    let rid: u64 = rand::random();
+    let rid_str = format!("{:016x}", rid);
 
-    // ── ZMQ sockets ──────────────────────────────────────────────────────────
-    // The worker uses a context that the autoscaler has already warmed
-    // (created and exercised with a throwaway socket) before this worker
-    // was spawned. This moves libzmq's first-socket I/O thread spawn
-    // cost (~5-10 ms on a busy agent process due to kernel scheduler
-    // latency for the freshly pthread_create'd I/O thread) out of the
-    // worker's cold-start measurement window and into agent startup.
-    //
-    // Without this hand-off, the first `ctx.socket(zmq::PUSH)` call in
-    // a fresh-context worker was responsible for the entire ~5-10 ms
-    // inflation of `cold_start_ms` on whichever stage's worker happened
-    // to lose the scheduler race; the rest of the boot phase (other
-    // libzmq calls, instantiate, export resolution) measures <100 us
-    // each.
     let t_before_ctx_ms = start_time.elapsed().as_secs_f64() * 1000.0;
     let ctx = worker_ctx;
     let t_ctx_ready_ms = start_time.elapsed().as_secs_f64() * 1000.0;
 
-    // Outputs: one handle per out-edge (broadcast fan-out sends to all).
-    // In-proc edges need no socket; each zmq edge gets its own PUSH.
     let mut worker_outputs: Vec<WorkerOutput> = Vec::with_capacity(output_specs.len());
     for spec in output_specs {
         match spec {
-            OutputSpec::Queue(edge) => worker_outputs.push(WorkerOutput::Queue(edge)),
-            OutputSpec::Zmq(addr) => {
-                let pusher = ctx.socket(zmq::PUSH).expect("push socket");
+            OutputSpec::Queue { edge, counter } => {
+                worker_outputs.push(WorkerOutput::Queue { edge, counter });
+            }
+            OutputSpec::Zmq { addr, counter } => {
+                let Some(zctx) = ctx.as_ref() else {
+                    fail("startup.output_connect", "missing zmq context".to_string());
+                    return;
+                };
+                let pusher = zctx.socket(zmq::PUSH).expect("push socket");
                 pusher.set_sndhwm(1000).ok();
                 if let Err(e) = pusher.connect(&addr) {
                     error!(log, "PUSH connect failed", addr = addr, err = e);
+                    fail("startup.output_connect", e.to_string());
                     return;
                 }
-                worker_outputs.push(WorkerOutput::Zmq { pusher });
+                worker_outputs.push(WorkerOutput::Zmq { pusher, counter });
             }
         }
     }
     let t_outputs_ready_ms = start_time.elapsed().as_secs_f64() * 1000.0;
 
-    let dealer = ctx.socket(zmq::DEALER).expect("dealer socket");
-    let t_dealer_socket_ms = start_time.elapsed().as_secs_f64() * 1000.0;
-    dealer.set_identity(rid_str.as_bytes()).ok();
-    dealer.set_rcvtimeo(50).ok();
-    let t_sockets_created_ms = start_time.elapsed().as_secs_f64() * 1000.0;
-
-    if input_edge.is_none() {
-        if let Err(e) = dealer.connect(&in_endpoint) {
-            error!(log, "DEALER connect failed", addr = in_endpoint, err = e);
-            return;
-        }
-    }
-    let t_dealer_connect_ms = start_time.elapsed().as_secs_f64() * 1000.0;
+    let (dealer_opt, t_dealer_socket_ms, t_sockets_created_ms, t_dealer_connect_ms) =
+        if input_edge.is_none() {
+            let Some(zctx) = ctx.as_ref() else {
+                fail("startup.input_connect", "missing zmq context".to_string());
+                return;
+            };
+            let dealer = zctx.socket(zmq::DEALER).expect("dealer socket");
+            let t_sock = start_time.elapsed().as_secs_f64() * 1000.0;
+            dealer.set_identity(rid_str.as_bytes()).ok();
+            dealer.set_rcvtimeo(50).ok();
+            let t_opt = start_time.elapsed().as_secs_f64() * 1000.0;
+            if let Err(e) = dealer.connect(&in_endpoint) {
+                error!(log, "DEALER connect failed", addr = in_endpoint, err = e);
+                fail("startup.input_connect", e.to_string());
+                return;
+            }
+            let t_conn = start_time.elapsed().as_secs_f64() * 1000.0;
+            (Some(dealer), t_sock, t_opt, t_conn)
+        } else {
+            let now_ms = start_time.elapsed().as_secs_f64() * 1000.0;
+            (None, now_ms, now_ms, now_ms)
+        };
 
     let envelope_format = match EnvelopeFormat::parse(&event_format) {
         Ok(f) => f,
         Err(e) => {
             error!(log, "bad event_format", err = e);
+            fail("startup.event_format", e.to_string());
             return;
         }
     };
-    // Outgoing wire format. `EPICO_BINARY_EDGES=1` switches stage OUTPUT to
-    // the compact binary envelope; decode is always magic-sniffed, so the
-    // first stage keeps accepting JSON from the loadgen and external
-    // producers with zero coordination. EOS markers are forwarded verbatim
-    // (they stay JSON), so EOS detection is unaffected end to end.
-    let out_format = if std::env::var("EPICO_BINARY_EDGES").map(|v| v == "1").unwrap_or(false) {
-        crate::envelope::EnvelopeFormat::Binary
-    } else {
-        envelope_format
-    };
+    let out_format = envelope_format;
     if out_format == crate::envelope::EnvelopeFormat::Binary {
         info!(log, "binary edges active: stage output uses binary envelope");
     }
@@ -511,6 +692,7 @@ fn run_wasm_worker(
             wasi:  WasiCtxBuilder::new().build(),
             http:  WasiHttpCtx::new(),
             limits: crate::host::default_store_limits(),
+            fuse_marks: Vec::new(),
         };
         let mut store = Store::new(&engine, host_state);
         // Bound this instance's resource growth and make it interruptible: a
@@ -520,13 +702,22 @@ fn run_wasm_worker(
         // stages does not weaken either one's sandbox.
         store.limiter(|s| &mut s.limits);
         store.epoch_deadline_trap();
+        // Component initializers execute inside `instantiate`, so the deadline
+        // must be armed before this call. Arming only in `StageInstance::call`
+        // either traps immediately at the default deadline or lets startup run
+        // without the intended initialization budget.
+        store.set_epoch_deadline(crate::host::init_epoch_ticks());
 
         let t_inst0 = start_time.elapsed().as_secs_f64() * 1000.0;
         let instance = match instance_pre.instantiate(&mut store) {
             Ok(i)  => i,
             Err(e) => {
                 error!(log, "component instantiation failed",
-                       stage = logical_name, err = e);
+                       stage = logical_name,
+                       phase = "initialization",
+                       budget_ms = crate::host::init_budget_ms(),
+                       err = e);
+                fail("startup.initialization", e.to_string());
                 return;
             }
         };
@@ -556,6 +747,7 @@ fn run_wasm_worker(
             Some(f) => f,
             None    => {
                 error!(log, "no process-event export found", stage = logical_name);
+                fail("startup.export", format!("{logical_name}: no process-event export"));
                 return;
             }
         };
@@ -563,6 +755,7 @@ fn run_wasm_worker(
             Some(t) => t,
             None    => {
                 error!(log, "could not introspect process-event type", stage = logical_name);
+                fail("startup.signature", format!("{logical_name}: missing process-event type"));
                 return;
             }
         };
@@ -575,6 +768,10 @@ fn run_wasm_worker(
                   stage = logical_name,
                   expected = "2",
                   got = param_types.len());
+            fail(
+                "startup.signature",
+                format!("{logical_name}: expected 2 parameters, got {}", param_types.len()),
+            );
             return;
         }
 
@@ -586,33 +783,38 @@ fn run_wasm_worker(
 
         // Typed fast path: if the generated agent registered concrete types for
         // this stage (and EPICO_DYNAMIC_DISPATCH != 1), type the resolved Func
-        // once and skip the per-event Val layer entirely. Falls back to the
-        // dynamic path on any prepare failure.
+        // once and skip the per-event Val layer entirely. A registered typed
+        // ABI is mandatory: failure to prepare it is a startup error, not a
+        // reason to silently run through a different conversion path.
         //
-        // A FUSED chain always runs dynamic: `PreparedDispatch::call` goes
-        // envelope→bytes in one shot and so cannot be chained without a new
-        // trait method. Comparing a typed unfused baseline against a dynamic
-        // fused arm would measure typed-vs-dynamic rather than unfused-vs-fused,
-        // so BOTH arms must be run with `EPICO_DYNAMIC_DISPATCH=1` for the M2
-        // numbers. Chained typed dispatch is real work, deferred until
-        // break-even is known.
-        let typed: Option<Box<dyn crate::typed::PreparedDispatch>> = if fused {
+        // A host-CHAINED fused stage always runs dynamic: `PreparedDispatch::call`
+        // goes envelope→bytes in one shot and so cannot be chained. Comparing a
+        // typed unfused baseline against a dynamic chained arm would measure
+        // typed-vs-dynamic rather than unfused-vs-fused, so both arms must run
+        // with `EPICO_DYNAMIC_DISPATCH=1` for that comparison. A COMPOSED fused
+        // stage is one component with an ordinary signature, so it is typed
+        // whenever the agent registered its physical name.
+        let typed: Option<Box<dyn crate::typed::PreparedDispatch>> = if chained {
             None
         } else {
-            match crate::typed::lookup(logical_name) {
-                Some(d) => match d.prepare(&mut store, process_fn) {
-                    Ok(p) => {
-                        info!(log, "TYPED DISPATCH ACTIVE — Val layer bypassed",
-                              stage = logical_name);
-                        Some(p)
-                    }
-                    Err(e) => {
-                        warn!(log, "typed dispatch prepare failed; using dynamic path",
-                              stage = logical_name, err = e);
-                        None
-                    }
-                },
-                None => None,
+            let candidate = crate::typed::lookup(logical_name)
+                .map(|dispatch| dispatch.prepare(&mut store, process_fn));
+            match crate::typed::require_registered_prepare(candidate) {
+                Ok(Some(prepared)) => {
+                    info!(log, "TYPED DISPATCH ACTIVE — Val layer bypassed",
+                          stage = logical_name);
+                    Some(prepared)
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    error!(log, "registered typed dispatch failed to prepare",
+                           stage = logical_name, err = error);
+                    fail(
+                        "startup.typed_prepare",
+                        format!("{logical_name}: typed dispatch ABI mismatch: {error}"),
+                    );
+                    return;
+                }
             }
         };
 
@@ -625,6 +827,13 @@ fn run_wasm_worker(
             in_fields,
             out_fields,
             hop_label: format!("{}#{}", logical_name, replica_idx),
+            hop_labels: if composed {
+                stage.fused_from.iter()
+                    .map(|half| format!("{}#{}", half.name, replica_idx))
+                    .collect()
+            } else {
+                vec![format!("{}#{}", logical_name, replica_idx)]
+            },
             results,
             typed,
         });
@@ -632,12 +841,15 @@ fn run_wasm_worker(
 
     if chain.is_empty() {
         error!(log, "worker has no components to run", stage = stage.name);
+        fail("startup.components", "worker has no components".to_string());
         return;
     }
-    if fused {
+    if chained || composed {
         info!(log, "FUSED WORKER — halves run back to back, edge deleted",
               stage = stage.name,
-              halves = chain.iter().map(|c| c.hop_label.clone())
+              fuse_impl = if composed { "composed" } else { "chain" },
+              typed = chain[0].typed.is_some(),
+              halves = chain.iter().flat_map(|c| c.hop_labels.iter().cloned())
                             .collect::<Vec<_>>().join(" -> "));
     }
 
@@ -645,7 +857,7 @@ fn run_wasm_worker(
     let t_export_lookup_ms = start_time.elapsed().as_secs_f64() * 1000.0;
 
     let boot_ms     = start_time.elapsed().as_secs_f64() * 1000.0;
-    let now_ts      = now_secs_f64();
+    let now_ts      = epico_logger::wall_now();
     let cold_start_ms = (now_ts - spawn_ts) * 1000.0;
 
     // Per-phase deltas. Each is the time spent IN that phase, not the
@@ -699,62 +911,40 @@ fn run_wasm_worker(
         "{{\"_ctrl\":\"hello\",\"rid\":\"{}\",\"fn\":\"{}\",\"n_credits\":{}}}",
         rid_str, stage.name, credit_window,
     );
-    // Build the transport handles. An in-process edge replaces the zmq socket
-    // on that side; the socket created above was never connected, so it's just
-    // dropped here. The credit-window hello is sent only on a zmq input — the
-    // queue path has no credit protocol.
     let mut worker_input = match input_edge {
         Some(edge) => WorkerInput::Queue(edge),
-        None       => {
+        None => {
+            let dealer = dealer_opt.expect("dealer socket created for zmq input");
             let _ = dealer.send(hello.as_bytes(), 0);
-            WorkerInput::Zmq { dealer, pending: VecDeque::new() }
+            WorkerInput::Zmq {
+                dealer,
+                pending: VecDeque::new(),
+            }
         }
     };
 
     let mut invocation_count: u64 = 0;
-    // Events processed since the last credit refill was sent. We refill
-    // when this hits half the window — early enough that the worker
-    // doesn't starve waiting for the dispatcher to know about freed
-    // credits, late enough that refill traffic stays well below per-
-    // event traffic. With credit_window=1 the threshold is 1, which
-    // means we send one refill per event — exactly the legacy behaviour
-    // with no extra round-trips.
     let refill_threshold: u32 = (credit_window / 2).max(1);
     let mut processed_since_refill: u32 = 0;
-    // ── Per-stage timing (D7) ────────────────────────────────────────────────
-    // The refill payload above carries the same numbers, but ONLY on the zmq
-    // path: an in-proc stage has no dispatcher to send them to, which is why
-    // every `worker_timing.*.total_us` in the phase-4 spsc/mpmc summaries reads
-    // 0.0. These counters are transport-independent, so the controller's
-    // compute-vs-overhead diagnosis works on the transports M2 actually
-    // measures. Accumulated locally, published on a window boundary.
     let mut timing_acc = TimingAccum::default();
     let mut last_timing_flush = Instant::now();
-    // Per-half `(enter_ts, exit_ts)` for the event in flight, index-aligned with
-    // `chain`. Hoisted so the hot loop allocates nothing.
     let mut hop_times: Vec<(f64, f64)> = Vec::with_capacity(chain.len());
-    // The boot-phase refill fields (cold_start_ms, ph_*) never change after
-    // worker boot; send them once and use a compact payload afterwards. The
-    // autoscaler parses refills with `.get` + defaults, so absent keys are
-    // fine, and the dispatcher only substring-scans for n_credits.
     let mut sent_boot_refill = false;
 
-    // Boot succeeded: this replica now counts toward the stage's live set for
-    // the EOS barrier (see eos.rs — the LAST worker out forwards the marker).
+    startup.mark_ready();
     barrier.worker_started();
 
-    /// Account one finished event into the local timing window, publishing it
-    /// into the shared stage counters when the window closes. Every path out of
-    /// the event loop below (passthrough, serde bypass, typed fast path, and
-    /// the dynamic path) records exactly once, so `events` counts events rather
-    /// than iterations. `wasm_ns` is the summed per-half call time — 0 on the
-    /// host-native bypasses, which genuinely run no wasm.
     macro_rules! record_timing {
-        ($total_t0:expr, $serde_ns:expr, $wasm_ns:expr) => {{
-            timing_acc.observe($total_t0.elapsed().as_nanos() as u64, $serde_ns, $wasm_ns);
-            if timing_acc.events >= TIMING_FLUSH_EVENTS
-                || $total_t0.saturating_duration_since(last_timing_flush)
-                    >= TIMING_FLUSH_INTERVAL
+        ($total_t0:expr, $serde_ns:expr, $wasm_ns:expr, $input_wait_ns:expr, $output_ns:expr $(,)?) => {{
+            timing_acc.observe(
+                $total_t0.elapsed().as_nanos() as u64,
+                $serde_ns,
+                $wasm_ns,
+                $input_wait_ns,
+                $output_ns,
+            );
+            if timing_acc.events >= TIMING_FLUSH_EVENTS_MAX
+                || $total_t0.saturating_duration_since(last_timing_flush) >= TIMING_FLUSH_INTERVAL
             {
                 timing_acc.flush_into(&timing);
                 last_timing_flush = $total_t0;
@@ -762,179 +952,206 @@ fn run_wasm_worker(
         }};
     }
 
-    // ── Event loop ────────────────────────────────────────────────────────────
-    // Events may arrive batched: one ROUTER message carries
-    // [<delimiter>, ev1, ev2, ...]. We process one event per iteration and
-    // stash the rest of the batch in `pending`, touching the socket only once
-    // the batch drains. This is the receive side of the dispatcher's event
-    // batching — it amortises one recv/poll across the whole batch while the
-    // per-event body below is unchanged. With batch_events=1 each message holds
-    // a single event and `pending` stays empty (legacy behaviour).
-    loop {
-        let event_owned = match worker_input.next_event(&drain_flag, &stage_stop) {
+    macro_rules! maybe_send_refill {
+        ($total_ns:expr, $serde_ns:expr, $latency_ms:expr) => {{
+            if worker_input.wants_credits() && processed_since_refill >= refill_threshold {
+                let refill_payload = if !sent_boot_refill {
+                    sent_boot_refill = true;
+                    format!(
+                        "{{\"_ctrl\":\"refill\",\"rid\":\"{}\",\"fn\":\"{}\",\
+                         \"cold_start_ms\":{:.5},\"spawn_ts\":{:.6},\
+                         \"spawn_to_thread_ms\":{:.5},\
+                         \"ph_ctx_ms\":{:.5},\"ph_outputs_ms\":{:.5},\
+                         \"ph_dealer_socket_ms\":{:.5},\"ph_dealer_setopt_ms\":{:.5},\
+                         \"ph_dealer_connect_ms\":{:.5},\"ph_pre_inst_ms\":{:.5},\
+                         \"ph_instantiate_ms\":{:.5},\"ph_export_ms\":{:.5},\
+                         \"ph_tail_ms\":{:.5},\"is_leader\":false,\"p99_latency_ms\":{},\
+                         \"total_ns\":{},\"serde_ns\":{},\"n_credits\":{}}}",
+                        rid_str,
+                        stage.name,
+                        cold_start_ms,
+                        spawn_ts,
+                        spawn_to_thread_ms,
+                        phase_ctx_ms,
+                        phase_outputs_ms,
+                        phase_dealer_socket_ms,
+                        phase_dealer_setopt_ms,
+                        phase_dealer_connect_ms,
+                        phase_pre_inst_ms,
+                        phase_instantiate_ms,
+                        phase_export_ms,
+                        phase_tail_ms,
+                        $latency_ms,
+                        $total_ns,
+                        $serde_ns,
+                        processed_since_refill,
+                    )
+                } else {
+                    format!(
+                        "{{\"_ctrl\":\"refill\",\"rid\":\"{}\",\"fn\":\"{}\",\
+                         \"is_leader\":false,\"p99_latency_ms\":{},\
+                         \"total_ns\":{},\"serde_ns\":{},\"n_credits\":{}}}",
+                        rid_str,
+                        stage.name,
+                        $latency_ms,
+                        $total_ns,
+                        $serde_ns,
+                        processed_since_refill,
+                    )
+                };
+                worker_input.send_control(refill_payload.as_bytes());
+                processed_since_refill = 0;
+            }
+        }};
+    }
+
+    'events: loop {
+        let input_wait_t0 = Instant::now();
+        let event_owned = match worker_input.next_event(
+            &drain_flag,
+            &stage_stop,
+            barrier.is_finishing(),
+        ) {
             Some(ev) => ev,
-            None     => break,
+            None => break,
         };
+        let input_wait_ns = input_wait_t0.elapsed().as_nanos() as u64;
         let event_bytes: &[u8] = event_owned.as_ref();
 
-        if event_bytes.is_empty() { continue; }
-
-        let total_t0 = Instant::now();
-
-        // Heartbeat every 16th event instead of every event: one
-        // clock_gettime + atomic store saved on 15/16 iterations. Staleness
-        // is bounded by 16 events, which at any rate above ~16 ev/s keeps it
-        // under the autoscaler's seconds-scale idle thresholds; below that
-        // rate the worker spends its life blocked in recv anyway.
-        if invocation_count & 0xF == 0 {
-            heartbeat.store(
-                SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
-                Ordering::Relaxed,
-            );
+        if event_bytes.is_empty() {
+            continue;
         }
 
-        // ── Native bypass: passthrough ────────────────────────────────────
-        // Forward bytes untouched. EOS is detected with a byte scan so this
-        // path pays no JSON parse at all. The reduced refill keeps the
-        // credit protocol and worker_timing (total_ns) alive; serde_ns is 0
-        // by construction.
-        if native_mode == Some("passthrough") {
-            const EOS_PAT: &[u8] = b"\"__epico_eos\"";
-            let is_eos = event_bytes.len() >= EOS_PAT.len()
-                && event_bytes.windows(EOS_PAT.len()).any(|w| w == EOS_PAT);
-            if is_eos {
-                // Report to the stage barrier and keep processing; the
-                // autoscaler drains the whole stage and the LAST worker out
-                // forwards the marker (see eos.rs).
+        match crate::eos::classify(event_bytes) {
+            Ok(Some(_)) => {
+                info!(
+                    log,
+                    "EOS marker received; reported to stage barrier",
+                    stage = stage.name
+                );
                 barrier.report(event_owned.clone());
                 worker_input.send_control(b"");
                 continue;
             }
-            send_all(&worker_outputs, event_owned.clone(), &never_drain);
+            Ok(None) => {}
+            Err(error) => {
+                warn!(log, "invalid control frame from dispatcher", err = error);
+                worker_input.send_control(b"");
+                fail("decode.control", error.to_string());
+                break 'events;
+            }
+        }
+
+        let total_t0 = Instant::now();
+
+        if native_mode == Some("passthrough") {
+            let output_t0 = Instant::now();
+            if !send_all(
+                &worker_outputs,
+                event_owned.clone(),
+                &crate::supervisor::SHUTDOWN,
+            ) {
+                fail("send", "passthrough output was not delivered".to_string());
+                break 'events;
+            }
+            let output_ns = output_t0.elapsed().as_nanos() as u64;
             invocation_count += 1;
             processed_since_refill += 1;
-            record_timing!(total_t0, 0, 0);
-            if worker_input.wants_credits() && processed_since_refill >= refill_threshold {
-                let total_ns = total_t0.elapsed().as_nanos() as u64;
-                let refill_payload = format!(
-                    "{{\"_ctrl\":\"refill\",\"rid\":\"{}\",\"fn\":\"{}\",\
-                     \"is_leader\":false,\"p99_latency_ms\":0,\
-                     \"total_ns\":{},\"serde_ns\":0,\"n_credits\":{}}}",
-                    rid_str, stage.name, total_ns, processed_since_refill,
-                );
-                worker_input.send_control(refill_payload.as_bytes());
-                processed_since_refill = 0;
-            }
+            record_timing!(total_t0, 0, 0, input_wait_ns, output_ns);
+            let total_ns = total_t0.elapsed().as_nanos() as u64;
+            maybe_send_refill!(total_ns, 0u64, 0u64);
             continue;
         }
 
-        // Nanosecond resolution: at small payloads parse+serialize is
-        // sub-microsecond, so `as_micros()` floored serde to 0 and made
-        // serde_frac collapse. Measure in ns; the summary still reports
-        // µs (as floats), so sub-µs costs survive instead of truncating.
         let mut serde_ns: u64 = 0;
 
         let parse_t0 = Instant::now();
         let envelope = match EventEnvelope::decode(envelope_format, event_owned.clone()) {
-            Ok(v)  => v,
+            Ok(v) => v,
             Err(e) => {
                 warn!(log, "bad event envelope from dispatcher", err = e);
                 worker_input.send_control(b"");
-                continue;
+                fail("decode.envelope", e.to_string());
+                break 'events;
             }
         };
         serde_ns += parse_t0.elapsed().as_nanos() as u64;
 
-        if envelope.is_eos() {
-            // Control-plane EOS (M0 barrier): report to the stage barrier and
-            // keep processing. The autoscaler transitions the stage to
-            // finishing (drains every replica); the LAST worker out forwards
-            // the marker, so nothing can be in flight behind it — this
-            // replaces the per-worker deferral AND fixes the sibling-overtake
-            // race (TODO 1.5) structurally.
-            info!(log, "EOS marker received; reported to stage barrier", stage = stage.name);
-            barrier.report(event_owned.clone());
-            worker_input.send_control(b"");
-            continue;
-        }
-
-        // ── Native bypass: serde ──────────────────────────────────────────
-        // Full envelope path (parse above + hop append + serialize below),
-        // zero Val construction, zero wasm. enter==exit so the hop records a
-        // zero-width residence — per-stage/per-replica telemetry stays alive
-        // but contributes ~nothing, as a host-native identity stage should.
         if native_mode == Some("serde") {
-            let enter_ts = now_secs_f64();
-            let exit_ts  = enter_ts;
+            let enter_ts = epico_logger::wall_now();
+            let exit_ts = enter_ts;
             let ser_t0 = Instant::now();
             let out = match envelope.encode_identity(&hop_label, enter_ts, exit_ts) {
                 Ok(b) => b,
                 Err(e) => {
                     error!(log, "identity encode failed", err = e);
                     worker_input.send_control(b"");
-                    continue;
+                    fail("encode.identity", e.to_string());
+                    break 'events;
                 }
             };
             serde_ns += ser_t0.elapsed().as_nanos() as u64;
-            send_all(&worker_outputs, out, &never_drain);
+            let output_t0 = Instant::now();
+            if !send_all(&worker_outputs, out, &crate::supervisor::SHUTDOWN) {
+                fail("send", "identity output was not delivered".to_string());
+                break 'events;
+            }
+            let output_ns = output_t0.elapsed().as_nanos() as u64;
             invocation_count += 1;
             processed_since_refill += 1;
-            record_timing!(total_t0, serde_ns, 0);
-            if worker_input.wants_credits() && processed_since_refill >= refill_threshold {
-                let total_ns = total_t0.elapsed().as_nanos() as u64;
-                let refill_payload = format!(
-                    "{{\"_ctrl\":\"refill\",\"rid\":\"{}\",\"fn\":\"{}\",\
-                     \"is_leader\":false,\"p99_latency_ms\":0,\
-                     \"total_ns\":{},\"serde_ns\":{},\"n_credits\":{}}}",
-                    rid_str, stage.name, total_ns, serde_ns, processed_since_refill,
-                );
-                worker_input.send_control(refill_payload.as_bytes());
-                processed_since_refill = 0;
-            }
+            record_timing!(total_t0, serde_ns, 0, input_wait_ns, output_ns);
+            let total_ns = total_t0.elapsed().as_nanos() as u64;
+            maybe_send_refill!(total_ns, serde_ns, 0u64);
             continue;
         }
 
         // ── Typed fast path ───────────────────────────────────────────────
-        // Never taken by a fused chain (see the `prepare` site above).
-        if let Some((tp, st_store, st_hop)) = chain.first_mut().and_then(|c| {
-            let StageInstance { typed, store, hop_label, .. } = c;
-            typed.as_mut().map(|t| (t, store, &*hop_label))
+        if let Some((tp, st_store, st_hops)) = chain.first_mut().and_then(|c| {
+            let StageInstance {
+                typed,
+                store,
+                hop_labels,
+                ..
+            } = c;
+            typed.as_mut().map(|t| (t, store, &*hop_labels))
         }) {
-            let mut enter_exit = (0.0_f64, 0.0_f64);
-            match tp.call(st_store, &envelope, st_hop, out_format, &mut enter_exit) {
+            let mut call_timing = crate::typed::TypedCallTiming::default();
+            match tp.call(st_store, &envelope, st_hops, out_format, &mut call_timing) {
                 Ok(out_bytes) => {
-                    let (enter_ts, exit_ts) = enter_exit;
-                    let latency_us = ((exit_ts - enter_ts) * 1e6).max(0.0) as u64;
-                    let prev_us = avg_latency_us.load(Ordering::Relaxed);
-                    avg_latency_us.store((prev_us * 3 + latency_us) / 4, Ordering::Relaxed);
-                    send_all(&worker_outputs, out_bytes, &never_drain);
+                    serde_ns = serde_ns.saturating_add(call_timing.serde_ns);
+                    let output_t0 = Instant::now();
+                    if !send_all(
+                        &worker_outputs,
+                        out_bytes,
+                        &crate::supervisor::SHUTDOWN,
+                    ) {
+                        fail("send", "typed output was not delivered".to_string());
+                        break 'events;
+                    }
+                    let output_ns = output_t0.elapsed().as_nanos() as u64;
                     invocation_count += 1;
                     processed_since_refill += 1;
-                    record_timing!(total_t0, serde_ns, latency_us.saturating_mul(1_000));
-                    if worker_input.wants_credits()
-                        && processed_since_refill >= refill_threshold
-                    {
-                        let total_ns = total_t0.elapsed().as_nanos() as u64;
-                        let refill_payload = format!(
-                            "{{\"_ctrl\":\"refill\",\"rid\":\"{}\",\"fn\":\"{}\",\
-                             \"is_leader\":false,\"p99_latency_ms\":{},\
-                             \"total_ns\":{},\"serde_ns\":{},\"n_credits\":{}}}",
-                            rid_str, stage.name, latency_us / 1000,
-                            total_ns, serde_ns, processed_since_refill,
-                        );
-                        worker_input.send_control(refill_payload.as_bytes());
-                        processed_since_refill = 0;
-                    }
+                    record_timing!(
+                        total_t0,
+                        serde_ns,
+                        call_timing.wasm_ns,
+                        input_wait_ns,
+                        output_ns,
+                    );
+                    let total_ns = total_t0.elapsed().as_nanos() as u64;
+                    maybe_send_refill!(total_ns, serde_ns, call_timing.wasm_ns / 1_000_000);
                 }
                 Err(e) => {
                     error!(log, "typed call failed", err = e);
                     worker_input.send_control(b"");
+                    fail("guest.typed", e.to_string());
+                    break 'events;
                 }
             }
             continue;
         }
 
-        // ── Dynamic path — and the ONLY path for a fused chain ─────────────
+        // ── Dynamic path — and the ONLY path for a host-chained fused stage ─
         //
         //   recv → decode ONCE → A.call → post_return(A)
         //                      → B.call → post_return(B)
@@ -951,7 +1168,8 @@ fn run_wasm_worker(
             Err(e) => {
                 error!(log, "event decode failed", err = e);
                 worker_input.send_control(b"");
-                continue;
+                fail("decode.event", e.to_string());
+                break 'events;
             }
         };
         let bench_val = match envelope.bench_val(&chain[0].param_types[1]) {
@@ -959,58 +1177,61 @@ fn run_wasm_worker(
             Err(e) => {
                 error!(log, "bench decode failed", err = e);
                 worker_input.send_control(b"");
-                continue;
+                fail("decode.bench", e.to_string());
+                break 'events;
             }
         };
 
         hop_times.clear();
-        let mut latency_us: u64 = 0;
-        // The value travelling down the chain. `None` after a failed half —
-        // which is also how the loop signals that this event must be dropped.
-        let mut carry: Option<(Val, Val)> = Some((ev_val, bench_val));
+        let mut wasm_ns: u64 = 0;
+        let host_bench_val = bench_val;
+        let mut carry: Option<(Val, Val)> = Some((ev_val, host_bench_val.clone()));
         for half in chain.iter_mut() {
             let Some((ev, bench)) = carry.take() else { break };
-            match half.call(ev, bench) {
+            match half.call(ev, bench, &mut hop_times) {
                 Ok(out) => {
-                    hop_times.push((out.enter, out.exit));
-                    latency_us += out.latency_us;
-                    carry = Some((out.event_val, out.bench_val));
+                    wasm_ns = wasm_ns.saturating_add(out.wasm_ns);
+                    carry = Some(keep_host_benchmark_context(
+                        out.event_val,
+                        out.bench_val,
+                        &host_bench_val,
+                    ));
                 }
                 Err(e) => {
                     error!(log, "process-event call error",
                            stage = half.hop_label.as_str(), err = e);
+                    fail("guest.dynamic", format!("{}: {e}", half.hop_label));
                     break;
                 }
             }
         }
-        let Some((ev_val, bench_val)) = carry else {
+        let Some((ev_val, _returned_bench_val)) = carry else {
             worker_input.send_control(b"");
-            continue;
+            break 'events;
         };
-
-        let prev_us = avg_latency_us.load(Ordering::Relaxed);
-        avg_latency_us.store((prev_us * 3 + latency_us) / 4, Ordering::Relaxed);
 
         // Serialization timing starts BEFORE the encode, so the reported
         // serde_us covers parse AND serialize rather than parse alone.
         let serialize_t0 = Instant::now();
         // The LAST half's output layout is what leaves this physical stage.
         let last = chain.last().expect("chain is non-empty");
-        let encoded = if chain.len() == 1 {
+        let encoded = if hop_times.len() == 1 {
             let (enter_ts, exit_ts) = hop_times[0];
             envelope.encode_output(
-                &ev_val, last.encode_fields(), &bench_val,
+                &ev_val, last.encode_fields(), &host_bench_val,
                 &last.hop_label, enter_ts, exit_ts, out_format,
             )
         } else {
             // One hop per half, adjacent in time: the contracted edge's
             // `inter_stage` gap collapses to ~0 in the existing summary while
             // `per_stage_latency_ms` still attributes time to each half.
-            let hops: Vec<(&str, f64, f64)> = chain.iter().zip(hop_times.iter())
-                .map(|(h, (e, x))| (h.hop_label.as_str(), *e, *x))
+            let hops: Vec<(&str, f64, f64)> = chain.iter()
+                .flat_map(|h| h.hop_labels.iter())
+                .zip(hop_times.iter())
+                .map(|(label, (e, x))| (label.as_str(), *e, *x))
                 .collect();
             envelope.encode_output_hops(
-                &ev_val, last.encode_fields(), &bench_val, &hops, out_format,
+                &ev_val, last.encode_fields(), &host_bench_val, &hops, out_format,
             )
         };
         let final_bytes = match encoded {
@@ -1018,100 +1239,51 @@ fn run_wasm_worker(
             Err(e) => {
                 error!(log, "event encode failed", err = e);
                 worker_input.send_control(b"");
-                continue;
+                fail("encode.event", e.to_string());
+                break 'events;
             }
         };
 
         serde_ns += serialize_t0.elapsed().as_nanos() as u64;
 
+        let output_t0 = Instant::now();
         if !final_bytes.is_empty() {
-            send_all(&worker_outputs, final_bytes, &never_drain);
+            if !send_all(
+                &worker_outputs,
+                final_bytes,
+                &crate::supervisor::SHUTDOWN,
+            ) {
+                fail("send", "event output was not delivered".to_string());
+                break 'events;
+            }
         }
+        let output_ns = output_t0.elapsed().as_nanos() as u64;
 
         let total_ns = total_t0.elapsed().as_nanos() as u64;
         invocation_count += 1;
         processed_since_refill += 1;
-        // Wasm cost is summed from the per-half hop windows rather than from
-        // `latency_us`, which the wasm layer already floored to whole
-        // microseconds — at these payload sizes a call is often sub-µs, and
-        // flooring it to 0 is precisely what would make a compute-bound stage
-        // look edge-bound to the controller.
-        let wasm_ns: u64 = hop_times.iter()
-            .map(|(enter, exit)| ((exit - enter) * 1e9).max(0.0) as u64)
-            .sum();
-        record_timing!(total_t0, serde_ns, wasm_ns);
-
-        // Send a refill once we've processed at least `refill_threshold`
-        // events since the last one. With larger windows the refill batches credits and
-        // metrics together — the metrics_payload for the autoscaler
-        // arrives less often but the latest sample is always carried.
-        if worker_input.wants_credits() && processed_since_refill >= refill_threshold {
-            let latency_ms = latency_us / 1000;
-            let refill_payload = if !sent_boot_refill {
-                sent_boot_refill = true;
-                format!(
-                    "{{\"_ctrl\":\"refill\",\"rid\":\"{}\",\"fn\":\"{}\",\
-                     \"cold_start_ms\":{:.5},\"spawn_ts\":{:.6},\
-                     \"spawn_to_thread_ms\":{:.5},\
-                     \"ph_ctx_ms\":{:.5},\
-                     \"ph_outputs_ms\":{:.5},\
-                     \"ph_dealer_socket_ms\":{:.5},\"ph_dealer_setopt_ms\":{:.5},\
-                     \"ph_dealer_connect_ms\":{:.5},\
-                     \"ph_pre_inst_ms\":{:.5},\
-                     \"ph_instantiate_ms\":{:.5},\"ph_export_ms\":{:.5},\
-                     \"ph_tail_ms\":{:.5},\
-                     \"is_leader\":false,\"p99_latency_ms\":{},\
-                     \"total_ns\":{},\"serde_ns\":{},\"n_credits\":{}}}",
-                    rid_str, stage.name, cold_start_ms, spawn_ts,
-                    spawn_to_thread_ms,
-                    phase_ctx_ms,
-                    phase_outputs_ms,
-                    phase_dealer_socket_ms, phase_dealer_setopt_ms,
-                    phase_dealer_connect_ms,
-                    phase_pre_inst_ms,
-                    phase_instantiate_ms, phase_export_ms,
-                    phase_tail_ms,
-                    latency_ms, total_ns, serde_ns, processed_since_refill,
-                )
-            } else {
-                // Boot-phase fields are static per worker and were already
-                // delivered; the steady-state refill carries only what the
-                // dispatcher (n_credits) and autoscaler (timing samples)
-                // actually consume per tick.
-                format!(
-                    "{{\"_ctrl\":\"refill\",\"rid\":\"{}\",\"fn\":\"{}\",\
-                     \"is_leader\":false,\"p99_latency_ms\":{},\
-                     \"total_ns\":{},\"serde_ns\":{},\"n_credits\":{}}}",
-                    rid_str, stage.name,
-                    latency_ms, total_ns, serde_ns, processed_since_refill,
-                )
-            };
-            worker_input.send_control(refill_payload.as_bytes());
-            processed_since_refill = 0;
-        }
+        record_timing!(total_t0, serde_ns, wasm_ns, input_wait_ns, output_ns);
+        maybe_send_refill!(total_ns, serde_ns, wasm_ns / 1_000_000);
     }
 
-    // Publish whatever the last window collected. A drain retires the replica
-    // mid-window, and during a morph that partial window is the most
-    // interesting one there is — it covers the moment the controller is trying
-    // to reason about.
     timing_acc.flush_into(&timing);
 
-    // EOS barrier: if the stage is finishing and this was the last live
-    // replica, forward the marker — every sibling has already drained and
-    // exited, so the marker is genuinely last for the whole stage.
+    // EOS barrier: stamp the last logical half's name so fused terminal stages
+    // satisfy `TerminalEosQuorum`.
     if let Some(marker) = barrier.worker_finished() {
         info!(log, "stage drained; forwarding EOS downstream", stage = stage.name);
-        send_all(&worker_outputs, marker, &never_drain);
+        let marker =
+            crate::eos::stamp_completed_stage(&marker, stage.terminal_logical_name())
+                .unwrap_or(marker);
+        if !send_all_control(
+            &worker_outputs,
+            marker,
+            &crate::supervisor::SHUTDOWN,
+        ) {
+            fail("send.control", "EOS marker was not delivered".to_string());
+        }
         worker_input.send_control(b"");
     }
 
     info!(log, "worker drained", rid = &rid_str[..8], invocations = invocation_count);
-}
-
-fn now_secs_f64() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64()
 }

@@ -8,7 +8,7 @@
 # attributable to that one hop alone.
 #
 # Run standalone:        epico run
-# Run the A/B harness:   bench/tp_bench_2stage.sh   (overrides deploy fields)
+# Run the codec matrix:  ./bench/bench_codec.sh (from repo root)
 
 package: epico:minbench@1.0.0
 
@@ -25,10 +25,8 @@ types:
     sensor_id: string
     value:     f64
 
-# Loadgen source — emits 500 k events at full blast, then sends EOS.
-# At ~100 k ev/s (WASM-call-limited for identity stages), this drains
-# in ~5 s — well within the 30 s EOS drain grace. The bench harness
-# (bench/tp_bench_2stage.sh) overrides count for longer runs.
+# Loadgen source — emits 100k events at full blast, then sends EOS.
+# `bench/bench_codec.sh` generates its own configs for longer benchmark sweeps.
 source:
   kind: loadgen
   profile: tp
@@ -66,10 +64,8 @@ deploy:
   source_format: binary
   event_format:  binary
 
-  # ── In-process fabric ──────────────────────────────────────────────────────
-  # Replace the ZMQ ingress dispatcher with a direct source→edge pump and
-  # drain the collector from the last stage's edge in-process. Zero sockets
-  # in the data path on a single host.
+  # Optional: uncomment `ingress_mode: inprocess` to replace the ZMQ ingress
+  # dispatcher with a direct source->edge pump and drain the collector in-process.
   #ingress_mode: inprocess
 
   # SPSC mesh for the relay→forward interior hop. One lock-free ring per

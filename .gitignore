@@ -1,53 +1,23 @@
 # Compilation artifacts
-/target/
 target/
 
-# Plots - ignore everything except Python scripts
-/plots/*
-!/plots/*.py
-!/plots/ablation_test/
-plots/ablation_test/*
-!plots/ablation_test/plot.py
-!plots/ablation_test/ablation.sh
+# Benchmark outputs
 bench/results/
-/macbook_tmp/
+examples/*/bench/results/
 
-# Deprecated code
-/deprecated/
-
-# Temp plot folder
-/plots/
-
-# Local review TODOs (not tracked)
-/TODOs/
-
-# Local AI review/notes (not tracked)
-/ZAI/
-
-# Pub folder
-/publications/
-/logs/
-
-# Prog folder
-/prog/
-
-# Sweep datas
-/sweep/
+# Large raw datasets (keep extracted compact CSVs tracked instead)
+*.parquet
 
 # Rust build artifacts
 **/*.rs.bk
 
 # Logs and runtime output
+logs/
+examples/*/logs/
 **/*.jsonl
 **/*.log
-# Run artifacts: profiling dumps and per-run summary JSON
 profile.json.gz
 **/*_summary.json
-examples/*/results_test/
-examples/*/logs/
-examples/*/logs_back/
-logs/
-analysis/
 
 # OS files
 .DS_Store
@@ -56,19 +26,21 @@ Thumbs.db
 # Editor files
 .vscode/
 .idea/
+*.code-workspace
 *.swp
 *.swo
-Epico.code-workspace
 
 # Environment files
 .env
 .env.*
 
-# Local visualisation tool: track the source, not the generated pages
-/epico-viz/
-
-# Python bytecode — bench/ scripts import each other, so running one
-# creates these next to the sources.
+# Python bytecode
 __pycache__/
 *.pyc
-.superpowers/
+
+# Private design notes
+/della97/
+/CLAUDE.md
+
+# Local agent skills
+/skills/

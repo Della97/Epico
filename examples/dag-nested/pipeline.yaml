@@ -60,15 +60,9 @@
 #     taildown     6    1          6
 #     terminal    12    1         12
 #
-# The collector receives EXACTLY 12 × sent. The test script recomputes this
-# table from `edges:` below rather than trusting these numbers, so the topology
-# can be edited without the assertions going stale.
+# The collector receives EXACTLY 12 × sent.
 #
-# Run:  epico run                     # sinusoidal load, see `source:` below
-#       tests/no_leak_dag_nested.sh   # conservation; uses .leak_test.yaml
-#
-# Keep the topology here and in .leak_test.yaml in step — they differ only in
-# how load is offered.
+# Run:  epico run   # sinusoidal load, see `source:` below
 
 package: epico:dagnested@1.0.0
 
@@ -93,11 +87,9 @@ types:
 # peak higher just pins every stage at max_replicas and clips the top of the
 # wave, which shows less than the sweep does.
 #
-# NOTE: rate-paced profiles never emit EOS — that is `pulse`/`tp` only. This run
-# therefore ends when the loadgen finishes its `duration` and the CLI's drain
-# grace expires (EPICO_EOS_DRAIN_SECS, default 30 s), not on a clean
-# end-of-stream. For an exactly-counted, EOS-terminated run use .leak_test.yaml,
-# which keeps the same topology with a `pulse` source.
+# NOTE: duration-bounded profiles emit an EOS watermark carrying the actual
+# admitted count once `duration` elapses, so the run still terminates cleanly
+# after draining all 14 stages.
 source:
   kind: loadgen
   profile: wave

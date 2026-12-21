@@ -22,12 +22,71 @@
 //!
 //!   epico bootstrap --cold-start-opt
 
-#[cfg(feature = "cold-start-opt")]
-use wasmtime::{InstanceAllocationStrategy, OptLevel, PoolingAllocationConfig};
 use wasmtime::Engine;
 use wasmtime::{StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::{ResourceTable, WasiCtx, WasiView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpView};
+
+pub(crate) struct EpochTicker {
+    stop: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl EpochTicker {
+    fn start(engine: Engine, period: std::time::Duration) -> std::io::Result<Self> {
+        let stop = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let thread_stop = stop.clone();
+        let handle = std::thread::Builder::new()
+            .name("epoch-ticker".into())
+            .spawn(move || {
+                let (lock, wake) = &*thread_stop;
+                let mut stopped = lock.lock().expect("epoch ticker mutex poisoned");
+                while !*stopped {
+                    let (next, _) = wake.wait_timeout(stopped, period)
+                        .expect("epoch ticker mutex poisoned");
+                    stopped = next;
+                    if !*stopped {
+                        engine.increment_epoch();
+                    }
+                }
+            })?;
+        Ok(Self { stop, handle: Some(handle) })
+    }
+
+    pub(crate) fn shutdown(&mut self) -> std::thread::Result<()> {
+        let (lock, wake) = &*self.stop;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+            wake.notify_all();
+        }
+        match self.handle.take() {
+            Some(handle) => handle.join(),
+            None => Ok(()),
+        }
+    }
+
+}
+
+impl Drop for EpochTicker {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+pub(crate) struct EngineRuntime {
+    engine: Engine,
+    ticker: EpochTicker,
+    settings: epico_engine::EngineSettings,
+}
+
+impl EngineRuntime {
+    pub(crate) fn engine(&self) -> &Engine { &self.engine }
+    pub(crate) fn settings(&self) -> &epico_engine::EngineSettings { &self.settings }
+
+    pub(crate) fn shutdown(&mut self) -> std::thread::Result<()> {
+        self.ticker.shutdown()
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Store payload
@@ -47,22 +106,81 @@ pub struct HostState {
     /// a single guest can allocate so one component can't exhaust the shared
     /// host process. Hooked up per-Store via `store.limiter(|s| &mut s.limits)`.
     pub limits: StoreLimits,
+    /// Wall-clock times of the `fuse-trace.boundary` calls made during the
+    /// current `process-event` call. Only a composed fused stage makes them;
+    /// the worker clears this before each call and turns it into per-half hops.
+    pub fuse_marks: Vec<f64>,
 }
 
 // ---------------------------------------------------------------------------
 // Guest resource & compute bounds
 // ---------------------------------------------------------------------------
 
-/// The epoch ticker advances the engine's epoch once per this many ms. Each
-/// Store arms a per-call deadline in these ticks, so it doubles as the
-/// resolution of the compute-interrupt timer.
-pub(crate) const EPOCH_TICK_MS: u64 = 1;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GuestBudgets {
+    pub init_ms: u64,
+    pub event_ms: u64,
+    pub epoch_tick_ms: u64,
+}
 
-/// Per-call CPU budget, in epoch ticks (≈ ms). A single guest invocation that
-/// runs longer than this is interrupted with a trap, so a runaway guest can't
-/// pin a worker thread forever in the shared-process model. Generous enough
-/// that well-behaved stream stages never approach it.
-pub(crate) const MAX_CALL_EPOCH_TICKS: u64 = 1_000;
+static GUEST_BUDGETS: std::sync::OnceLock<GuestBudgets> = std::sync::OnceLock::new();
+
+fn guest_budgets() -> GuestBudgets {
+    *GUEST_BUDGETS.get_or_init(|| GuestBudgets {
+        init_ms: crate::config::default_init_budget_ms(),
+        event_ms: crate::config::default_event_budget_ms(),
+        epoch_tick_ms: crate::config::default_epoch_tick_ms(),
+    })
+}
+
+/// Install the already-validated effective deadline settings before the engine
+/// or any worker is created. The agent supports one run per process, so later
+/// attempts may only repeat the same values.
+pub(crate) fn configure_guest_budgets(budgets: GuestBudgets) -> Result<(), String> {
+    if let Some(existing) = GUEST_BUDGETS.get() {
+        return if *existing == budgets {
+            Ok(())
+        } else {
+            Err(format!(
+                "guest budgets were already configured as {existing:?}, cannot replace them with {budgets:?}"
+            ))
+        };
+    }
+    GUEST_BUDGETS
+        .set(budgets)
+        .map_err(|_| "guest budgets were configured concurrently".to_string())
+}
+
+/// Epoch-ticker period in milliseconds. Environment variables are resolved
+/// and strictly validated in `RuntimeOverrides`; the hot path reads only this
+/// immutable effective value.
+pub(crate) fn epoch_tick_ms() -> u64 {
+    guest_budgets().epoch_tick_ms
+}
+
+/// Per-call CPU budget expressed in epoch ticks, which is the unit
+/// `Store::set_epoch_deadline` takes.
+///
+/// Derived from the configured event budget so changing the tick period cannot
+/// silently change how long a guest is allowed to run. Rounds up.
+pub(crate) fn max_call_epoch_ticks() -> u64 {
+    event_budget_ms().div_ceil(epoch_tick_ms()).max(1)
+}
+
+pub(crate) fn event_budget_ms() -> u64 {
+    guest_budgets().event_ms
+}
+
+/// Component-initialization budget in wall-clock milliseconds. Initialization
+/// is deliberately separate from the per-event call budget because WASI
+/// adapters and language runtimes may need more startup work than one event.
+pub(crate) fn init_budget_ms() -> u64 {
+    guest_budgets().init_ms
+}
+
+pub(crate) fn init_epoch_ticks() -> u64 {
+    init_budget_ms().div_ceil(epoch_tick_ms()).max(1)
+}
 
 /// Default per-instance resource ceiling. Caps linear-memory and table growth
 /// with ample headroom for legitimate stages — the point is to bound the worst
@@ -70,7 +188,7 @@ pub(crate) const MAX_CALL_EPOCH_TICKS: u64 = 1_000;
 pub(crate) fn default_store_limits() -> StoreLimits {
     StoreLimitsBuilder::new()
         .memory_size(256 * 1024 * 1024) // 256 MiB per instance
-        .table_elements(1_000_000)
+        .table_elements(10_000)
         .build()
 }
 
@@ -138,63 +256,29 @@ const ENGINE_WARMUP_WAT: &str = r#"
 /// defaults (OnDemand allocator, None opt level, no CoW, single-threaded
 /// compilation). This gives a clean baseline for cold-start benchmarking.
 ///
-/// After the engine is built, we eagerly compile a tiny throwaway
-/// component to populate Cranelift's lazy internal state. This shifts
+/// When `allow_component_warmup` is true, after the engine is built we eagerly
+/// compile a tiny throwaway component to populate Cranelift's lazy internal state. This shifts
 /// the first-compile penalty out of the user-visible cold-start window
 /// and into agent startup. Without this step, whichever real stage
 /// compiles first absorbs ~13 ms of extra time that the others don't
 /// pay — visible as a misleading "compile_ms" outlier for the leading
 /// stage in the decomposition figures.
-pub(crate) fn build_engine(total_max_replicas: usize) -> Engine {
+pub(crate) fn build_engine(
+    total_max_replicas: usize,
+    allow_component_warmup: bool,
+) -> EngineRuntime {
     #[cfg(feature = "cold-start-opt")]
     eprintln!("[epico] cold-start-opt: ENABLED");
     #[cfg(not(feature = "cold-start-opt"))]
     eprintln!("[epico] cold-start-opt: DISABLED");
 
-    let mut wasm_config = wasmtime::Config::new();
-    wasm_config.wasm_component_model(true);
-    // Enable cooperative compute interruption: combined with the epoch ticker
-    // thread (spawned below) and a per-call deadline on each Store, this lets a
-    // runaway guest be trapped instead of pinning its worker thread. Applies to
-    // both the AOT and JIT paths so they share the same isolation guarantees.
-    wasm_config.epoch_interruption(true);
-
-    #[cfg(feature = "cold-start-opt")]
-    {
-        // Components may contain multiple inner modules (user code + wasi
-        // adapter + wasi-http adapter). Size core/memory/table slots with
-        // headroom for up to 4 modules per component.
-        let component_slots = ((total_max_replicas as f64) * 1.2).ceil() as u32;
-        let component_slots = component_slots.max(100);
-        let core_slots = component_slots * 4;
-
-        wasm_config.cranelift_opt_level(OptLevel::Speed);
-        wasm_config.parallel_compilation(true);
-        wasm_config.memory_init_cow(true);
-
-        let mut pool = PoolingAllocationConfig::default();
-        pool.total_core_instances(core_slots);
-        pool.total_memories(core_slots);
-        pool.total_tables(core_slots);
-        pool.table_elements(10_000);
-        pool.total_component_instances(component_slots);
-        wasm_config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
-    }
-
-    #[cfg(not(feature = "cold-start-opt"))]
-    {
-        // Explicit baseline: disable every optimization so measurements
-        // are not contaminated by partial defaults.
-        use wasmtime::OptLevel;
-        wasm_config.cranelift_opt_level(OptLevel::None);
-        wasm_config.parallel_compilation(false);
-        wasm_config.memory_init_cow(false);
-        // allocation_strategy defaults to OnDemand — no pool needed.
-        let _ = total_max_replicas;
-    }
-
-    let engine = Engine::new(&wasm_config)
-        .expect("Failed to create Wasmtime engine");
+    let settings = epico_engine::EngineSettings::new(
+        cfg!(feature = "cold-start-opt"),
+        total_max_replicas,
+    );
+    let engine = settings
+        .build_engine()
+        .expect("Failed to create Wasmtime engine from shared settings");
 
     // ── Cranelift warmup ──────────────────────────────────────────────────────
     // Compile a microscopic throwaway component to populate Cranelift's
@@ -202,36 +286,42 @@ pub(crate) fn build_engine(total_max_replicas: usize) -> Engine {
     // the side effect on engine internals. Non-fatal on failure: if the
     // warmup compile somehow errors, we log and continue rather than
     // refusing to start.
-    let t_warm = std::time::Instant::now();
-    match wasmtime::component::Component::new(&engine, ENGINE_WARMUP_WAT) {
-        Ok(_throwaway) => {
-            eprintln!(
-                "[engine] cranelift warmup complete in {:.2} ms",
-                t_warm.elapsed().as_secs_f64() * 1000.0
-            );
-        }
-        Err(e) => {
-            eprintln!(
-                "[engine] cranelift warmup failed (continuing without it): {}",
-                e
-            );
+    if allow_component_warmup {
+        let t_warm = std::time::Instant::now();
+        match wasmtime::component::Component::new(&engine, ENGINE_WARMUP_WAT) {
+            Ok(_throwaway) => {
+                eprintln!(
+                    "[engine] cranelift warmup complete in {:.2} ms",
+                    t_warm.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "[engine] cranelift warmup failed (continuing without it): {}",
+                    e
+                );
+            }
         }
     }
 
-    // Epoch ticker: advances the engine's epoch once per EPOCH_TICK_MS so the
-    // per-call deadlines armed on each worker Store actually fire. Detached
-    // daemon for the life of the process; ~1k wakeups/s, negligible cost. The
-    // Engine is Arc-backed, so the clone just shares the same engine.
-    {
-        let ticker_engine = engine.clone();
-        std::thread::Builder::new()
-            .name("epoch-ticker".into())
-            .spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_millis(EPOCH_TICK_MS));
-                ticker_engine.increment_epoch();
-            })
-            .expect("failed to spawn epoch ticker");
-    }
+    // Epoch ticker: advances the engine's epoch once per `epoch_tick_ms()` so
+    // the per-call deadlines armed on each worker Store actually fire.
+    // Detached daemon for the life of the process. The Engine is Arc-backed,
+    // so the clone just shares the same engine.
+    //
+    // The period is deliberately coarse (IMPROVEMENTS.md 1.2): this thread
+    // used to wake 1000x/s from process start to process exit regardless of
+    // load, and its sole consumer is a 1 s deadline.
+    let period = std::time::Duration::from_millis(epoch_tick_ms());
+    eprintln!(
+        "[engine] epoch ticker period {} ms (init budget {} ms; event budget {} ms = {} ticks)",
+        epoch_tick_ms(),
+        init_budget_ms(),
+        event_budget_ms(),
+        max_call_epoch_ticks(),
+    );
+    let ticker = EpochTicker::start(engine.clone(), period)
+        .expect("failed to spawn epoch ticker");
 
-    engine
+    EngineRuntime { engine, ticker, settings }
 }

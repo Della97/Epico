@@ -17,11 +17,11 @@
 //!     bools, and `option<T>` of each). Nested records and lists are
 //!     not supported — a stage requiring those would need new cases
 //!     in `type_to_kind` / `json_scalar_to_val` / `scalar_val_to_json`.
-//!   - Unknown WIT types fall back to `FieldKind::String` rather than
-//!     erroring. That's wrong if the stage actually declares e.g. a
-//!     list field, but we'd notice immediately at worker boot when the
-//!     call traps. Worth revisiting when we grow the supported set.
+//!   - Invalid or missing required values return structured errors. Optional
+//!     absence/null remains `None`; a present optional value must still have
+//!     the declared type.
 
+use anyhow::{anyhow, bail, Result};
 use wasmtime::component::{Type, Val};
 
 // ---------------------------------------------------------------------------
@@ -141,57 +141,85 @@ pub(crate) fn json_to_record_val(
     json: &serde_json::Value,
     fields: &[RecordField],
     _record_type: &Type,
-) -> Val {
-    let vals: Vec<(String, Val)> = fields
-        .iter()
-        .map(|f| {
-            let val = json_field_to_val(json.get(&f.json_name), f);
-            (f.name.clone(), val)
-        })
-        .collect();
-    Val::Record(vals)
+) -> Result<Val> {
+    let mut vals = Vec::with_capacity(fields.len());
+    for field in fields {
+        let val = json_field_to_val(json.get(&field.json_name), field)?;
+        vals.push((field.name.clone(), val));
+    }
+    Ok(Val::Record(vals))
 }
 
-fn json_field_to_val(jv: Option<&serde_json::Value>, field: &RecordField) -> Val {
+fn json_field_to_val(jv: Option<&serde_json::Value>, field: &RecordField) -> Result<Val> {
     if field.is_option {
-        let inner = jv
-            .and_then(|v| if v.is_null() { None } else { Some(v) })
-            .map(|v| json_scalar_to_val(v, field.inner_kind));
-        match inner {
-            Some(v) => Val::Option(Some(Box::new(v))),
-            None => Val::Option(None),
+        match jv {
+            None | Some(serde_json::Value::Null) => Ok(Val::Option(None)),
+            Some(value) => Ok(Val::Option(Some(Box::new(json_scalar_to_val(
+                value,
+                field.inner_kind,
+            ).map_err(|e| anyhow!("field {:?}: {e}", field.json_name))?)))),
         }
     } else {
         match jv {
-            Some(v) => json_scalar_to_val(v, field.inner_kind),
-            None => default_val(field.inner_kind),
+            None => bail!(
+                "required field {:?} is missing (expected {})",
+                field.json_name,
+                kind_name(field.inner_kind)
+            ),
+            Some(serde_json::Value::Null) => bail!(
+                "required field {:?} is null (expected {})",
+                field.json_name,
+                kind_name(field.inner_kind)
+            ),
+            Some(value) => json_scalar_to_val(value, field.inner_kind)
+                .map_err(|e| anyhow!("field {:?}: {e}", field.json_name)),
         }
     }
 }
 
-fn json_scalar_to_val(v: &serde_json::Value, kind: FieldKind) -> Val {
-    match kind {
-        FieldKind::String => Val::String(v.as_str().unwrap_or("").to_string()),
-        FieldKind::F64 => Val::Float64(v.as_f64().unwrap_or(0.0)),
-        FieldKind::F32 => Val::Float32(v.as_f64().unwrap_or(0.0) as f32),
-        FieldKind::U64 => Val::U64(v.as_u64().unwrap_or(0)),
-        FieldKind::U32 => Val::U32(v.as_u64().unwrap_or(0) as u32),
-        FieldKind::S64 => Val::S64(v.as_i64().unwrap_or(0)),
-        FieldKind::S32 => Val::S32(v.as_i64().unwrap_or(0) as i32),
-        FieldKind::Bool => Val::Bool(v.as_bool().unwrap_or(false)),
-    }
+fn json_scalar_to_val(v: &serde_json::Value, kind: FieldKind) -> Result<Val> {
+    let wrong_type = || anyhow!("expected {}, got {v}", kind_name(kind));
+    Ok(match kind {
+        FieldKind::String => Val::String(v.as_str().ok_or_else(wrong_type)?.to_string()),
+        FieldKind::F64 => {
+            let value = v.as_f64().ok_or_else(wrong_type)?;
+            if !value.is_finite() {
+                bail!("expected finite f64, got {value}");
+            }
+            Val::Float64(value)
+        }
+        FieldKind::F32 => {
+            let source = v.as_f64().ok_or_else(wrong_type)?;
+            let value = source as f32;
+            if !source.is_finite() || !value.is_finite() {
+                bail!("value {source} is outside the finite f32 range");
+            }
+            Val::Float32(value)
+        }
+        FieldKind::U64 => Val::U64(v.as_u64().ok_or_else(wrong_type)?),
+        FieldKind::U32 => {
+            let value = v.as_u64().ok_or_else(wrong_type)?;
+            Val::U32(u32::try_from(value).map_err(|_| anyhow!("value {value} is outside u32 range"))?)
+        }
+        FieldKind::S64 => Val::S64(v.as_i64().ok_or_else(wrong_type)?),
+        FieldKind::S32 => {
+            let value = v.as_i64().ok_or_else(wrong_type)?;
+            Val::S32(i32::try_from(value).map_err(|_| anyhow!("value {value} is outside s32 range"))?)
+        }
+        FieldKind::Bool => Val::Bool(v.as_bool().ok_or_else(wrong_type)?),
+    })
 }
 
-fn default_val(kind: FieldKind) -> Val {
+pub(crate) fn kind_name(kind: FieldKind) -> &'static str {
     match kind {
-        FieldKind::String => Val::String(String::new()),
-        FieldKind::F64 => Val::Float64(0.0),
-        FieldKind::F32 => Val::Float32(0.0),
-        FieldKind::U64 => Val::U64(0),
-        FieldKind::U32 => Val::U32(0),
-        FieldKind::S64 => Val::S64(0),
-        FieldKind::S32 => Val::S32(0),
-        FieldKind::Bool => Val::Bool(false),
+        FieldKind::String => "string",
+        FieldKind::F64 => "f64",
+        FieldKind::F32 => "f32",
+        FieldKind::U64 => "u64",
+        FieldKind::U32 => "u32",
+        FieldKind::S64 => "s64",
+        FieldKind::S32 => "s32",
+        FieldKind::Bool => "bool",
     }
 }
 
@@ -206,56 +234,83 @@ fn default_val(kind: FieldKind) -> Val {
 /// the guest preserves record field order, which wit-bindgen does by
 /// construction. If output-vs-input type ordering ever diverges we'd
 /// want to key by name instead.
-pub(crate) fn record_val_to_json(val: &Val, fields: &[RecordField]) -> serde_json::Value {
+pub(crate) fn record_val_to_json(val: &Val, fields: &[RecordField]) -> Result<serde_json::Value> {
     use serde_json::{Map, Value};
-    use std::collections::HashMap;
-    let mut map = Map::new();
-    if let Val::Record(rec) = val {
-        // Build a lookup once, use it for every field. The fields slice
-        // is small (typically <20 entries), so a HashMap is overkill
-        // for scan cost but cheap to build and removes the positional
-        // assumption entirely.
-        let by_name: HashMap<&str, &RecordField> =
-            fields.iter().map(|f| (f.name.as_str(), f)).collect();
-        for (name, field_val) in rec.iter() {
-            if let Some(f) = by_name.get(name.as_str()) {
-                if let Some(jv) = val_to_json_value(field_val, f) {
-                    map.insert(f.json_name.clone(), jv);
-                }
+    let Val::Record(rec) = val else {
+        bail!("guest output must be a record, got {val:?}");
+    };
+    if rec.len() != fields.len() {
+        bail!(
+            "guest output record has {} fields; schema requires {}",
+            rec.len(),
+            fields.len(),
+        );
+    }
+    let mut map = Map::with_capacity(fields.len());
+    // Fast path: wit-bindgen emits record fields in declaration order (zero HashMap alloc).
+    let positional = rec
+        .iter()
+        .zip(fields.iter())
+        .all(|((name, _), field)| name == &field.name);
+    if positional {
+        for ((_, value), field) in rec.iter().zip(fields.iter()) {
+            if let Some(json) = val_to_json_value(value, field)
+                .map_err(|error| anyhow!("field {:?}: {error}", field.json_name))?
+            {
+                map.insert(field.json_name.clone(), json);
             }
         }
+        return Ok(Value::Object(map));
     }
-    Value::Object(map)
+    let mut values: std::collections::HashMap<&str, &Val> =
+        std::collections::HashMap::with_capacity(rec.len());
+    for (name, value) in rec {
+        if values.insert(name.as_str(), value).is_some() {
+            bail!("guest output contains duplicate field {name:?}");
+        }
+    }
+    for field in fields {
+        let value = values.get(field.name.as_str()).ok_or_else(|| {
+            anyhow!("guest output is missing field {:?}", field.json_name)
+        })?;
+        if let Some(json) = val_to_json_value(value, field)
+            .map_err(|error| anyhow!("field {:?}: {error}", field.json_name))?
+        {
+            map.insert(field.json_name.clone(), json);
+        }
+    }
+    Ok(Value::Object(map))
 }
 
-fn val_to_json_value(val: &Val, field: &RecordField) -> Option<serde_json::Value> {
+fn val_to_json_value(val: &Val, field: &RecordField) -> Result<Option<serde_json::Value>> {
     if field.is_option {
         if let Val::Option(opt) = val {
             match opt {
-                Some(inner) => scalar_val_to_json(inner),
-                None => None, // omit None fields from JSON
+                Some(inner) => scalar_val_to_json(inner, field.inner_kind).map(Some),
+                None => Ok(None), // omit None fields from JSON
             }
         } else {
-            None
+            bail!("expected option<{}>, got {val:?}", kind_name(field.inner_kind))
         }
     } else {
-        scalar_val_to_json(val)
+        scalar_val_to_json(val, field.inner_kind).map(Some)
     }
 }
 
-fn scalar_val_to_json(val: &Val) -> Option<serde_json::Value> {
+fn scalar_val_to_json(val: &Val, kind: FieldKind) -> Result<serde_json::Value> {
     use serde_json::json;
-    match val {
-        Val::String(s) => Some(json!(s)),
-        Val::Float64(f) => Some(json!(f)),
-        Val::Float32(f) => Some(json!(f)),
-        Val::U64(n) => Some(json!(n)),
-        Val::U32(n) => Some(json!(n)),
-        Val::S64(n) => Some(json!(n)),
-        Val::S32(n) => Some(json!(n)),
-        Val::Bool(b) => Some(json!(b)),
-        _ => None,
-    }
+    let wrong = || anyhow!("expected {}, got {val:?}", kind_name(kind));
+    Ok(match (kind, val) {
+        (FieldKind::String, Val::String(value)) => json!(value),
+        (FieldKind::F64, Val::Float64(value)) if value.is_finite() => json!(value),
+        (FieldKind::F32, Val::Float32(value)) if value.is_finite() => json!(value),
+        (FieldKind::U64, Val::U64(value)) => json!(value),
+        (FieldKind::U32, Val::U32(value)) => json!(value),
+        (FieldKind::S64, Val::S64(value)) => json!(value),
+        (FieldKind::S32, Val::S32(value)) => json!(value),
+        (FieldKind::Bool, Val::Bool(value)) => json!(value),
+        _ => return Err(wrong()),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -265,42 +320,53 @@ fn scalar_val_to_json(val: &Val) -> Option<serde_json::Value> {
 /// Build `bench-ctx` as a `Val` from JSON. Bench-ctx has a fixed shape
 /// that doesn't change across pipelines, so we hardcode the field list
 /// rather than introspecting.
-pub(crate) fn json_to_bench_val(json: &serde_json::Value, bench_type: &Type) -> Val {
+pub(crate) fn json_to_bench_val(json: &serde_json::Value, bench_type: &Type) -> Result<Val> {
     if let Type::Record(_rt) = bench_type {
         let vals: Vec<(String, Val)> = vec![
             (
                 "bench-ts-wall".to_string(),
-                json_to_opt_f64(json.get("bench_ts_wall")),
+                json_to_opt_f64(json.get("bench_ts_wall"))?,
             ),
-            ("bench-ts".to_string(), json_to_opt_f64(json.get("bench_ts"))),
+            ("bench-ts".to_string(), json_to_opt_f64(json.get("bench_ts"))?),
             (
                 "bench-seq".to_string(),
-                json_to_opt_u64(json.get("bench_seq")),
+                json_to_opt_u64(json.get("bench_seq"))?,
             ),
             (
                 "bench-hops".to_string(),
                 json_to_bench_hops(json.get("bench_hops"), bench_type),
             ),
         ];
-        Val::Record(vals)
+        Ok(Val::Record(vals))
     } else {
-        Val::Bool(false)
+        bail!("bench parameter must be a record, got {bench_type:?}")
     }
 }
 
-fn json_to_opt_f64(v: Option<&serde_json::Value>) -> Val {
-    let inner = v.and_then(|x| x.as_f64()).map(Val::Float64);
-    match inner {
-        Some(v) => Val::Option(Some(Box::new(v))),
-        None => Val::Option(None),
+fn json_to_opt_f64(v: Option<&serde_json::Value>) -> Result<Val> {
+    match v {
+        None | Some(serde_json::Value::Null) => Ok(Val::Option(None)),
+        Some(value) => {
+            let value = value
+                .as_f64()
+                .ok_or_else(|| anyhow!("expected optional f64, got {value}"))?;
+            if !value.is_finite() {
+                bail!("expected finite optional f64, got {value}");
+            }
+            Ok(Val::Option(Some(Box::new(Val::Float64(value)))))
+        }
     }
 }
 
-fn json_to_opt_u64(v: Option<&serde_json::Value>) -> Val {
-    let inner = v.and_then(|x| x.as_u64()).map(Val::U64);
-    match inner {
-        Some(v) => Val::Option(Some(Box::new(v))),
-        None => Val::Option(None),
+fn json_to_opt_u64(v: Option<&serde_json::Value>) -> Result<Val> {
+    match v {
+        None | Some(serde_json::Value::Null) => Ok(Val::Option(None)),
+        Some(value) => {
+            let value = value
+                .as_u64()
+                .ok_or_else(|| anyhow!("expected optional u64, got {value}"))?;
+            Ok(Val::Option(Some(Box::new(Val::U64(value)))))
+        }
     }
 }
 

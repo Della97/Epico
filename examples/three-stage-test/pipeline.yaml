@@ -1,13 +1,11 @@
-# Example Epico pipeline in the new single-file format.
-# Compare to dags/pipeline.yaml (old format) to see the reduction.
-#
+# Example three-stage Epico pipeline with a native in-process source and sink.
 # Every field is optional except stages[].name and stages[].src.
 # Defaults here are picked for a low-latency stream FaaS.
 
 package: epico:temps@1.0.0
 
 variables:
-  default_min: &min_replicas 3
+  default_min: &min_replicas 0
   default_max: &max_replicas 3
 
 # Physical nodes. Each node has a name (referenced by `placement` below
@@ -30,26 +28,6 @@ types:
     anomaly:   bool?
     severity:  string?
 
-# source:
-#   kind: loadgen
-#   rate: 500
-#   duration: 180
-#   profile: wave
-#   wave_min: 400
-#   wave_period: 120
-
-# source:
-#   kind: loadgen
-#   rate: 5000
-#   duration: 180
-#   profile: steady
-#   sensors: 50
-
-# source:
-#   kind: loadgen
-#   profile: tp
-#   count: 5000000
-
 sink:
   placement: local
   src: ./stages/sink.rs
@@ -58,11 +36,6 @@ source:
   placement: local
   src: ./stages/source.rs
 
-# The pipeline. `warmup` is an identity pass-through whose only job is to
-# absorb the first-stage process warmup costs (page-cache miss on the
-# .wasm/.cwasm, first pthread_create, ZMQ I/O thread spawn, first event
-# arrival). Without it, the leading real stage shows inflated cold_start
-# numbers that contaminate AOT/JIT comparisons.
 stages:
   - name: normalize
     placement: local

@@ -2,7 +2,7 @@
 //! into `master_<ts>_summary.json`.
 //!
 //! The JSON layout is a STABLE INTERFACE: the Python analysis/plot scripts
-//! (bench/, tests/plot_leak.py, external notebooks) consume it by key. Add
+//! (bench/, external notebooks) consume it by key. Add
 //! blocks freely; do not rename or restructure existing ones.
 
 use std::sync::{Arc, Mutex};
@@ -14,6 +14,49 @@ use serde_json::json;
 use super::stats::{mean, pct, pct_r5, round3, subsample_events, subsample_f64, subsample_rate};
 use super::{RunTelemetry, ScalingEvent};
 
+fn build_counters_block(tel: &RunTelemetry, stage_names: &[String]) -> serde_json::Value {
+    let mut per_stage_count = std::collections::BTreeMap::new();
+    for stage in stage_names {
+        per_stage_count.insert(stage.clone(), 0);
+    }
+    for (stage, count) in &tel.per_stage_count {
+        per_stage_count.insert(stage.clone(), *count);
+    }
+    json!({
+        "events_received": tel.terminal_arrivals,
+        "terminal_arrivals": tel.terminal_arrivals,
+        "per_stage_count": per_stage_count,
+        "source_admitted": tel.source_admitted,
+        "source_dropped": tel.source_dropped,
+        "sink_accepted": tel.sink_accepted,
+        "failed": tel.failures.len(),
+        "latency_eligible": tel.latency_eligible,
+        "latency_missing_metadata": tel.latency_missing_metadata,
+        "latency_invalid_metadata": tel.latency_invalid_metadata,
+        "dropped_stage_labels": tel.dropped_stage_labels,
+        "dropped_replica_labels": tel.dropped_replica_labels,
+    })
+}
+
+fn build_e2e_latency_block(sorted_samples: &[f64], population: u64) -> serde_json::Value {
+    let available = !sorted_samples.is_empty();
+    let stat = |p| available.then(|| pct_r5(sorted_samples, p));
+    json!({
+        "available": available,
+        "count": population,
+        "sample_count": sorted_samples.len(),
+        "sampling": "uniform_reservoir",
+        "p50": stat(0.50),
+        "p90": stat(0.90),
+        "p95": stat(0.95),
+        "p99": stat(0.99),
+        "p999": stat(0.999),
+        "max": available.then(|| sorted_samples.last().copied().unwrap_or(0.0)),
+        "mean": available.then(|| mean(sorted_samples)),
+        "samples": sorted_samples,
+    })
+}
+
 pub(crate) fn build_summary(
     log:           &Logger,
     telemetry:     Arc<Mutex<RunTelemetry>>,
@@ -21,33 +64,44 @@ pub(crate) fn build_summary(
     test_duration: f64,
     stage_names:   &[String],
     run_config:    serde_json::Value,
+    outcome:       &str,
+    terminal_complete: bool,
 ) -> serde_json::Value {
+    let rss_at_summary_start = super::resources::current_rss_bytes();
     let tel = match telemetry.lock() {
         Ok(t)  => t,
         Err(_) => return json!({}),
     };
 
     let mut e2e = tel.e2e_ms.clone();
-    e2e.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let n = e2e.len();
+    e2e.sort_by(f64::total_cmp);
+    let sample_n = e2e.len();
+    let eligible_n = tel.latency_eligible;
 
-    // Histogram (50 buckets, capped at 3×p99) — kept for backward compat
-    // with the existing plot pipeline. Paper plots should be generated
-    // from the raw `e2e_ms_samples` list below, not these 50 buckets.
-    let (hist_labels, hist_counts) = if n > 0 {
+    let (hist_labels, hist_counts) = if sample_n > 0 {
         let max_lat = (pct_r5(&e2e, 0.99) * 3.0).max(1.0).min(*e2e.last().unwrap());
-        let bw      = max_lat / 50.0;
-        let labels: Vec<f64> = (0..50).map(|i| (i as f64 * bw + bw / 2.0) * 1e5).map(|v| v.round() / 1e5).collect();
-        let counts: Vec<usize> = (0..50)
-            .map(|i| e2e.iter().filter(|&&l| l >= i as f64 * bw && l < (i + 1) as f64 * bw).count())
+        let bw = max_lat / 50.0;
+        let labels: Vec<f64> = (0..50)
+            .map(|i| ((i as f64 * bw + bw / 2.0) * 1e5).round() / 1e5)
             .collect();
+        let mut counts = vec![0usize; 50];
+        if bw > 0.0 {
+            for &l in &e2e {
+                if l <= max_lat {
+                    let bin = ((l / bw) as usize).min(49);
+                    counts[bin] += 1;
+                }
+            }
+        }
         (labels, counts)
-    } else { (vec![], vec![]) };
+    } else {
+        (vec![], vec![])
+    };
 
     // CDF
-    let step = (n / 200).max(1);
-    let cdf_x: Vec<f64> = (0..n).step_by(step).map(|i| pct_r5(&e2e, i as f64 / n as f64)).collect();
-    let cdf_y: Vec<f64> = (0..n).step_by(step).map(|i| ((i + 1) as f64 / n as f64 * 100.0 * 100.0).round() / 100.0).collect();
+    let step = (sample_n / 200).max(1);
+    let cdf_x: Vec<f64> = (0..sample_n).step_by(step).map(|i| pct_r5(&e2e, i as f64 / sample_n as f64)).collect();
+    let cdf_y: Vec<f64> = (0..sample_n).step_by(step).map(|i| ((i + 1) as f64 / sample_n as f64 * 100.0 * 100.0).round() / 100.0).collect();
 
     // Per-second received counts, aligned to test_start.
     let recv_buckets = &tel.recv_per_second;
@@ -63,10 +117,11 @@ pub(crate) fn build_summary(
         .collect();
 
     info!(log, "e2e summary",
-          n = n,
+          n = eligible_n,
+          samples = sample_n,
           p50 = format!("{:.3}ms", pct_r5(&e2e, 0.50)),
           p99 = format!("{:.3}ms", pct_r5(&e2e, 0.99)),
-          max = format!("{:.3}ms", if n > 0 { e2e[n-1] } else { 0.0 }));
+          max = format!("{:.3}ms", e2e.last().copied().unwrap_or(0.0)));
 
     // ── Paper-grade blocks ────────────────────────────────────────────────
 
@@ -74,11 +129,8 @@ pub(crate) fn build_summary(
     let env_block = build_environment_block();
 
     // Counters. recv_count is the total event arrivals at the collector.
-    let recv_count: u64 = recv_per_s.iter().sum();
-    let counters_block = json!({
-        "events_received":     recv_count,
-        "per_stage_count":     tel.per_stage_count,
-    });
+    let recv_count = tel.terminal_arrivals;
+    let counters_block = build_counters_block(&tel, stage_names);
 
     // Throughput. Sustained ev/s over the full test_duration; reviewers
     // typically want a warm-up-trimmed version too, so we supply both.
@@ -111,9 +163,11 @@ pub(crate) fn build_summary(
         .iter()
         .map(|(name, samples)| {
             let mut s = samples.clone();
-            s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            s.sort_by(f64::total_cmp);
             let stats = json!({
-                "count":   s.len(),
+                "count":   tel.per_stage_count.get(name).copied().unwrap_or(0),
+                "sample_count": s.len(),
+                "sampling": "uniform_reservoir",
                 "p50":     pct_r5(&s, 0.50),
                 "p95":     pct_r5(&s, 0.95),
                 "p99":     pct_r5(&s, 0.99),
@@ -126,22 +180,7 @@ pub(crate) fn build_summary(
         .collect();
 
     let latency_block = json!({
-        "e2e": {
-            "count":   n,
-            "p50":     pct_r5(&e2e, 0.50),
-            "p90":     pct_r5(&e2e, 0.90),
-            "p95":     pct_r5(&e2e, 0.95),
-            "p99":     pct_r5(&e2e, 0.99),
-            "p999":    pct_r5(&e2e, 0.999),
-            "max":     if n > 0 { e2e[n-1] } else { 0.0 },
-            "mean":    mean(&e2e),
-            // Full sample list enabling arbitrary percentile / CDF
-            // computation downstream. Subsampled at 1 in K if the run is
-            // large, to keep JSON size bounded — a 10 M event run with
-            // raw samples would be ~80 MB of JSON.
-            "samples":              subsample_f64(&e2e, 100_000),
-            "samples_subsample_rate": subsample_rate(n, 100_000),
-        },
+        "e2e": build_e2e_latency_block(&e2e, eligible_n),
         "per_stage": per_stage_latency_block,
     });
 
@@ -155,7 +194,11 @@ pub(crate) fn build_summary(
 
     // Ingress wait at stage 0 — see CollectorStats::observe for how the
     // samples are produced and why they track the full event population.
-    let ingress_wait_block = build_ingress_wait_block(&tel.ingress_wait_ms, stage_names);
+    let ingress_wait_block = build_ingress_wait_block(
+        &tel.ingress_wait_ms,
+        tel.ingress_wait_samples_seen,
+        stage_names,
+    );
 
     // Per-event raw log. Powers latency-over-time plots and any ad-hoc
     // analysis downstream. Subsampled to EVENTS_SAMPLE_CAP to keep the
@@ -168,7 +211,9 @@ pub(crate) fn build_summary(
     events_sorted.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     let events_sample = subsample_events(&events_sorted, EVENTS_SAMPLE_CAP);
     let events_block = json!({
-        "count":             tel.per_event_log.len(),
+        "count":             eligible_n,
+        "sample_count":      tel.per_event_log.len(),
+        "sampling":          "uniform_reservoir",
         "subsample_rate":    subsample_rate(tel.per_event_log.len(), EVENTS_SAMPLE_CAP),
         // Each row: [recv_t_s, e2e_ms, [[stage, enter_ts, exit_ts], ...]].
         // Compact positional encoding — ~3x smaller than named-field JSON.
@@ -188,11 +233,14 @@ pub(crate) fn build_summary(
         "rss_mb_samples":  resource_rss,
         "sample_count":    tel.resource_samples.len(),
     });
+    let sampled_rss_peak = tel.resource_samples.iter().map(|sample| sample.rss_bytes).max();
 
     // Worker timing breakdown.
     let worker_timing_block = build_worker_timing_block(
         &tel.total_us_samples,
         &tel.serde_us_samples,
+        &tel.input_wait_ns_samples,
+        &tel.output_blocked_ns_samples,
         &tel.per_stage_latency_ms,
     );
 
@@ -209,8 +257,33 @@ pub(crate) fn build_summary(
         .iter()
         .map(|(stage, samples)| (stage.clone(), json!(samples)))
         .collect();
+    let output_backpressure_block: serde_json::Map<String, serde_json::Value> = tel
+        .output_backpressure_samples
+        .iter()
+        .map(|(stage, samples)| {
+            (stage.clone(), json!({
+                "samples": samples,
+                "scale_up_suppression_transitions": tel
+                    .output_backpressure_suppressions.get(stage).copied().unwrap_or(0),
+            }))
+        })
+        .collect();
+    let regulator_block = json!({
+        "name": "queue_threshold_v2_backpressure_guard",
+        "queue_depth_unit": "events_waiting_at_stage_input",
+        "output_backpressure": {
+            "definition": "producer observed a full bounded in-process downstream boundary",
+            "unobservable_value": null,
+            "per_stage": serde_json::Value::Object(output_backpressure_block),
+        },
+    });
 
-    json!({
+    let mut summary = json!({
+        "lifecycle": {
+            "outcome": outcome,
+            "terminal_quorum_complete": terminal_complete,
+            "failures": tel.failures,
+        },
         // ── Run configuration (for cross-run comparison/sweeps) ──────────────
         "run_config":    run_config,
 
@@ -227,21 +300,46 @@ pub(crate) fn build_summary(
         "worker_timing": worker_timing_block,
         "per_replica":   per_replica_block,
         "queue_depth":   serde_json::Value::Object(queue_depth_block),
+        "physical_transfers": {
+            "definition": "successful boundary transfers; one event and encoded frame bytes per actual destination",
+            "multipart_overhead_included": false,
+            "edges": tel.physical_transfers,
+        },
+        "measurement_contract": {
+            "version": 3,
+            "default_sample_mode": "bounded_uniform_reservoir",
+            "e2e_sample_cap": super::collector::LATENCY_SAMPLE_CAP,
+            "event_sample_cap": super::collector::EVENTS_LIVE_CAP,
+            "per_stage_sample_cap": super::collector::PER_STAGE_SAMPLE_CAP,
+            "per_replica_sample_cap": super::collector::PER_REPLICA_SAMPLE_CAP,
+            "throughput_history_seconds": super::collector::RECV_BUCKET_CAP,
+            "multipart_overhead_in_physical_bytes": false,
+            "raw_capture": {
+                "enabled": tel.raw_capture_path.is_some(),
+                "path": tel.raw_capture_path,
+                "queue_capacity": tel.raw_capture_queue_capacity,
+                "max_bytes": tel.raw_capture_max_bytes,
+                "max_record_bytes": super::raw::MAX_RECORD_BYTES,
+                "backpressure": "fail_run_on_full",
+                "write_failure": "fail_run",
+                "memory_retention": "bounded_channel_only",
+            },
+        },
 
         // ── Legacy fields (kept for existing plot scripts) ────────────────────
         "stage_names":       stage_names,
         "dispatcher_names":  dispatcher_names,
         "test_start_wall":   test_start,
         "duration":          (test_duration * 10.0).round() / 10.0,
-        "e2e_count":         n,
+        "e2e_count":         eligible_n,
         "p50":               pct_r5(&e2e, 0.50),
         "p90":               pct_r5(&e2e, 0.90),
         "p99":               pct_r5(&e2e, 0.99),
         "p999":              pct_r5(&e2e, 0.999),
-        "min":               if n > 0 { pct_r5(&e2e, 0.0) } else { 0.0 },
-        "max":               if n > 0 { e2e[n-1] }       else { 0.0 },
-        "mean":              if n > 0 { (e2e.iter().sum::<f64>() / n as f64 * 1e5).round() / 1e5 } else { 0.0 },
-        "cold_start_e2e_ms": if n > 0 { Some(pct_r5(&e2e, 0.0)) } else { None::<f64> },
+        "min":               if sample_n > 0 { pct_r5(&e2e, 0.0) } else { 0.0 },
+        "max":               e2e.last().copied().unwrap_or(0.0),
+        "mean":              if sample_n > 0 { (e2e.iter().sum::<f64>() / sample_n as f64 * 1e5).round() / 1e5 } else { 0.0 },
+        "cold_start_e2e_ms": if sample_n > 0 { Some(pct_r5(&e2e, 0.0)) } else { None::<f64> },
         "hist_labels":       hist_labels,
         "hist_counts":       hist_counts,
         "cdf_x":             cdf_x,
@@ -253,7 +351,48 @@ pub(crate) fn build_summary(
         "cold_start_data":   [],
         "cold_start_list":   [],
         "cold_start_milestones": {},
-    })
+    });
+    summary
+        .as_object_mut()
+        .expect("summary root is an object")
+        .insert("actions".to_owned(), json!(tel.action_events));
+    summary
+        .as_object_mut()
+        .expect("summary root is an object")
+        .insert("regulator".to_owned(), regulator_block);
+    if let Some(intents) = tel.intents.clone() {
+        summary
+            .as_object_mut()
+            .expect("summary root is an object")
+            .insert("intents".to_owned(), intents);
+    }
+    let rss_after_summary_build = super::resources::current_rss_bytes();
+    let peak_rss = sampled_rss_peak
+        .into_iter()
+        .chain(rss_at_summary_start)
+        .chain(rss_after_summary_build)
+        .max();
+    let rss_mb = |bytes: Option<u64>| bytes.map(|value| round3(value as f64 / 1_048_576.0));
+    let resources = summary["resources"]
+        .as_object_mut()
+        .expect("resources block is an object");
+    resources.insert("rss_mb_sampled_peak".into(), json!(rss_mb(sampled_rss_peak)));
+    resources.insert("rss_mb_at_summary_start".into(), json!(rss_mb(rss_at_summary_start)));
+    resources.insert("rss_mb_after_summary_build".into(), json!(rss_mb(rss_after_summary_build)));
+    resources.insert(
+        "rss_mb_peak_including_summary_build".into(),
+        json!(rss_mb(peak_rss)),
+    );
+    resources.insert(
+        "summary_build_delta_mb".into(),
+        json!(match (rss_at_summary_start, rss_after_summary_build) {
+            (Some(before), Some(after)) => {
+                Some(round3((after as f64 - before as f64) / 1_048_576.0))
+            }
+            _ => None,
+        }),
+    );
+    summary
 }
 
 /// Build the worker_timing block for the summary JSON.
@@ -270,12 +409,16 @@ pub(crate) fn build_summary(
 fn build_worker_timing_block(
     total_us_samples:  &std::collections::HashMap<String, Vec<u64>>,
     serde_us_samples:  &std::collections::HashMap<String, Vec<u64>>,
+    input_wait_ns_samples: &std::collections::HashMap<String, Vec<u64>>,
+    output_blocked_ns_samples: &std::collections::HashMap<String, Vec<u64>>,
     wasm_ms_samples:   &std::collections::HashMap<String, Vec<f64>>,
 ) -> serde_json::Value {
-    // Collect all stage names across all three maps.
+    // Collect all stage names across every independently measured component.
     let mut all_stages: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for k in total_us_samples.keys() { all_stages.insert(k.clone()); }
     for k in serde_us_samples.keys() { all_stages.insert(k.clone()); }
+    for k in input_wait_ns_samples.keys() { all_stages.insert(k.clone()); }
+    for k in output_blocked_ns_samples.keys() { all_stages.insert(k.clone()); }
     for k in wasm_ms_samples.keys()  { all_stages.insert(k.clone()); }
 
     if all_stages.is_empty() {
@@ -289,17 +432,32 @@ fn build_worker_timing_block(
         // so sub-µs serialization doesn't floor to 0). Convert to µs as f64
         // here: the summary keys stay named *_us and stay in microseconds for
         // downstream consumers, but carry sub-µs precision.
-        let mut total: Vec<f64> = total_us_samples.get(stage).cloned().unwrap_or_default()
-            .iter().map(|&ns| ns as f64 / 1000.0).collect();
-        let mut serde: Vec<f64> = serde_us_samples.get(stage).cloned().unwrap_or_default()
-            .iter().map(|&ns| ns as f64 / 1000.0).collect();
-        // wasm residence comes from bench hops in ms → µs.
-        let mut wasm_us: Vec<f64> = wasm_ms_samples.get(stage).cloned().unwrap_or_default()
-            .iter().map(|&ms| ms * 1000.0).collect();
+        let mut total: Vec<f64> = total_us_samples
+            .get(stage)
+            .map(|v| v.iter().map(|&ns| ns as f64 / 1000.0).collect())
+            .unwrap_or_default();
+        let mut serde: Vec<f64> = serde_us_samples
+            .get(stage)
+            .map(|v| v.iter().map(|&ns| ns as f64 / 1000.0).collect())
+            .unwrap_or_default();
+        let mut input_wait: Vec<f64> = input_wait_ns_samples
+            .get(stage)
+            .map(|v| v.iter().map(|&ns| ns as f64 / 1000.0).collect())
+            .unwrap_or_default();
+        let mut output_send: Vec<f64> = output_blocked_ns_samples
+            .get(stage)
+            .map(|v| v.iter().map(|&ns| ns as f64 / 1000.0).collect())
+            .unwrap_or_default();
+        let mut wasm_us: Vec<f64> = wasm_ms_samples
+            .get(stage)
+            .map(|v| v.iter().map(|&ms| ms * 1000.0).collect())
+            .unwrap_or_default();
 
-        total.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        serde.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        wasm_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        total.sort_by(f64::total_cmp);
+        serde.sort_by(f64::total_cmp);
+        input_wait.sort_by(f64::total_cmp);
+        output_send.sort_by(f64::total_cmp);
+        wasm_us.sort_by(f64::total_cmp);
 
         // Overhead = total - wasm. Pair-wise on sorted arrays is not
         // meaningful, so we compute it from percentile arithmetic. For the
@@ -313,7 +471,8 @@ fn build_worker_timing_block(
             pct(&serde, 0.50) / pct(&total, 0.50)
         } else { 0.0 };
 
-        let n = total.len().max(wasm_us.len()).max(serde.len());
+        let n = total.len().max(wasm_us.len()).max(serde.len())
+            .max(input_wait.len()).max(output_send.len());
 
         // 3-decimal µs == ns precision; keeps JSON compact.
         let r3 = |x: f64| (x * 1000.0).round() / 1000.0;
@@ -336,6 +495,24 @@ fn build_worker_timing_block(
                 "max":  r3(serde.last().copied().unwrap_or(0.0)),
                 "mean": r3(mean(&serde)),
                 "samples": subsample_f64(&serde, 50_000),
+            },
+            "input_wait_us": {
+                "definition": "time before active service waiting for the next data event; disjoint from total_us",
+                "p50":  r3(pct(&input_wait, 0.50)),
+                "p95":  r3(pct(&input_wait, 0.95)),
+                "p99":  r3(pct(&input_wait, 0.99)),
+                "max":  r3(input_wait.last().copied().unwrap_or(0.0)),
+                "mean": r3(mean(&input_wait)),
+                "samples": subsample_f64(&input_wait, 50_000),
+            },
+            "output_send_us": {
+                "definition": "time inside downstream sends, including bounded-edge backpressure; subset of total_us",
+                "p50":  r3(pct(&output_send, 0.50)),
+                "p95":  r3(pct(&output_send, 0.95)),
+                "p99":  r3(pct(&output_send, 0.99)),
+                "max":  r3(output_send.last().copied().unwrap_or(0.0)),
+                "mean": r3(mean(&output_send)),
+                "samples": subsample_f64(&output_send, 50_000),
             },
             "wasm_us": {
                 "p50":  r3(pct(&wasm_us, 0.50)),
@@ -482,6 +659,7 @@ fn build_inter_stage_block(
 /// entry stage's name so the JSON shape is uniform with `inter_stage`.
 fn build_ingress_wait_block(
     samples:     &[f64],
+    population:  u64,
     stage_names: &[String],
 ) -> serde_json::Value {
     if samples.is_empty() || stage_names.is_empty() {
@@ -496,7 +674,9 @@ fn build_ingress_wait_block(
         "stages": [
             {
                 "stage":  &stage_names[0],
-                "count":  n,
+                "count":  population,
+                "sample_count": n,
+                "sampling": "uniform_reservoir",
                 "p50":    pct(&sorted, 0.50),
                 "p95":    pct(&sorted, 0.95),
                 "p99":    pct(&sorted, 0.99),
@@ -575,10 +755,17 @@ fn build_scaling_block(
         let stage_events: Vec<&ScalingEvent> = events.iter()
             .filter(|e| e.stage == *name).collect();
 
-        // Replicas-over-time: start at 0, emit a point for every event.
+        // Replicas-over-time: start at 0, emit points only for replica-count
+        // transitions (skip morph_begin/morph_end/morph_failed and init_*
+        // markers whose new_count is 0 so morphs don't drop the timeline to 0).
         let mut replicas: Vec<(f64, usize)> = vec![(0.0, 0)];
         for e in &stage_events {
-            replicas.push((round3(e.t_s), e.new_count));
+            if matches!(
+                e.action.as_str(),
+                "spawn" | "cold_start" | "drain" | "fuse" | "split" | "identity"
+            ) {
+                replicas.push((round3(e.t_s), e.new_count));
+            }
         }
 
         let scale_up_count   = stage_events.iter().filter(|e| e.action == "spawn"

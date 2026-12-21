@@ -3,12 +3,19 @@
 members = [
     "epico-cli",
     "epico-sdk",
+    "epico-wire",
     "epico-core/master",
     "epico-core/dispatcher",
     "epico-core/logger",
+    "epico-engine",
     "epico-loadgen",
 ]
 resolver = "2"
+
+[workspace.dependencies]
+wasmtime = { version = "=26.0.1", features = ["component-model"] }
+wasmtime-wasi = "=26.0.1"
+wasmtime-wasi-http = "=26.0.1"
 
 # ── Release version — THE single source of truth ─────────────────────────────
 #

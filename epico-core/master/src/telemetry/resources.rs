@@ -12,16 +12,42 @@
 //! sample series aligns with the other per-stage timestamps emitted by
 //! the autoscaler and collector.
 
-use super::{ResourceSample, RunTelemetry};
+use super::{push_bounded, ResourceSample, RunTelemetry, RESOURCE_SAMPLE_CAP};
 use epico_logger::Logger;
 use epico_logger::{info, warn};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System};
+use sysinfo::{Pid, ProcessRefreshKind, System};
 
-/// Start the sampler thread. Returns immediately; the caller does not
-/// need to join — the thread exits on its own when `running` is cleared.
+/// Owned resource-sampler task. Shutdown clears the shared run flag, wakes an
+/// interval wait immediately, and joins the thread before telemetry is read for
+/// finalization.
+pub(crate) struct ResourceSampler {
+    running: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ResourceSampler {
+    pub(crate) fn shutdown(&mut self) -> std::thread::Result<()> {
+        self.running.store(false, Ordering::Release);
+        if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
+            handle.join()
+        } else {
+            Ok(())
+        }
+    }
+
+}
+
+impl Drop for ResourceSampler {
+    fn drop(&mut self) {
+        let _ = self.shutdown();
+    }
+}
+
+/// Start the sampler thread and return its owner.
 ///
 /// `interval_ms` is the cadence between samples. A value of 0 means the
 /// caller has chosen to disable resource sampling; that's handled at the
@@ -33,12 +59,26 @@ pub(crate) fn spawn(
     test_start:  Instant,
     interval_ms: u64,
     log:         Logger,
-) {
+) -> ResourceSampler {
     assert!(
         interval_ms > 0,
         "resources::spawn called with interval_ms=0 — caller should skip the spawn entirely",
     );
-    std::thread::spawn(move || sample_loop(telemetry, running, test_start, interval_ms, log));
+    let task_running = running.clone();
+    let handle = std::thread::spawn(move || {
+        sample_loop(telemetry, task_running, test_start, interval_ms, log)
+    });
+    ResourceSampler { running, handle: Some(handle) }
+}
+
+/// Read this process's resident set without retaining a long-lived sampler.
+/// Summary construction uses the snapshots to include its own allocation peak
+/// in the run's memory budget.
+pub(crate) fn current_rss_bytes() -> Option<u64> {
+    let pid = Pid::from_u32(std::process::id());
+    let mut system = System::new();
+    system.refresh_process_specifics(pid, ProcessRefreshKind::new().with_memory());
+    system.process(pid).map(sysinfo::Process::memory)
 }
 
 fn sample_loop(
@@ -48,25 +88,14 @@ fn sample_loop(
     interval_ms: u64,
     log:         Logger,
 ) {
-    // Build a sysinfo::System that only refreshes what we need — process
-    // CPU + memory. Default RefreshKind refreshes everything (disks,
-    // networks, users, …) and that's pure overhead here.
-    let refresh = RefreshKind::new().with_processes(
-        ProcessRefreshKind::new()
-            .with_cpu()
-            .with_memory(),
-    );
-    let mut sys = System::new_with_specifics(refresh);
     let pid = Pid::from_u32(std::process::id());
+    let kind = ProcessRefreshKind::new().with_cpu().with_memory();
+    let mut sys = System::new();
     let cpu_norm_cpus = detect_available_cpus();
 
-    // First refresh establishes baseline CPU counters. The reported
-    // cpu_usage() is zero until the second refresh, so we discard the
-    // first sample to avoid polluting the series with a leading zero.
-    sys.refresh_processes_specifics(
-        ProcessRefreshKind::new().with_cpu().with_memory(),
-    );
-    std::thread::sleep(Duration::from_millis(interval_ms));
+    // First refresh establishes baseline CPU counters for this PID only.
+    sys.refresh_process_specifics(pid, kind);
+    std::thread::park_timeout(Duration::from_millis(interval_ms));
 
     info!(log, "resource sampler started",
           interval_ms = interval_ms,
@@ -74,9 +103,7 @@ fn sample_loop(
           cpu_norm_cpus = cpu_norm_cpus);
 
     while running.load(Ordering::Relaxed) {
-        sys.refresh_processes_specifics(
-            ProcessRefreshKind::new().with_cpu().with_memory(),
-        );
+        sys.refresh_process_specifics(pid, kind);
 
         let sample = match sys.process(pid) {
             Some(p) => ResourceSample {
@@ -96,16 +123,16 @@ fn sample_loop(
         };
 
         if let Ok(mut tel) = telemetry.lock() {
-            tel.resource_samples.push(sample);
+            push_bounded(&mut tel.resource_samples, RESOURCE_SAMPLE_CAP, sample);
         }
 
-        std::thread::sleep(Duration::from_millis(interval_ms));
+        std::thread::park_timeout(Duration::from_millis(interval_ms));
     }
 
     info!(log, "resource sampler stopped");
 }
 
-fn detect_available_cpus() -> usize {
+pub(crate) fn detect_available_cpus() -> usize {
     #[cfg(target_os = "linux")]
     {
         if let Some(n) = linux_affinity_cpu_count() {

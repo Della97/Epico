@@ -89,7 +89,8 @@ impl EventSource for Source {
                     .str_field("unit", unit)
                     .f64_field("value", value)
                     .bool_field("is_anomaly", is_anomaly)
-                    .finish(),
+                    .finish()
+                    .expect("example event must fit the Epico wire limits"),
             )
         } else {
             serde_json::to_vec(&serde_json::json!({

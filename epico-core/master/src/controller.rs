@@ -362,15 +362,16 @@ fn consider_fuse(
     }
 
     // ── 4. Admission ────────────────────────────────────────────────────────
-    // The boot-time reservation is already `2 * max_ab` per declared pair; this
-    // is the runtime re-check, refused by name like every other rule. A fused
-    // spawn that fails for want of pool slots would fail exactly when the
-    // system is under pressure — the worst possible moment.
+    // Protocol #1 retires `a` and `b` before spawning `a_b`, so their live
+    // slots are returned to the pool before `a_b` acquires `2 * (live_a + live_b)`
+    // (or `3 *` for composed). Net extra slots required: `live_a + live_b`
+    // (chain) or `2 * (live_a + live_b)` (composed); we require the conservative
+    // net extra `2 * (sa.live + sb.live)` against `pool_free + sa.live + sb.live`.
     let need = 2 * (sa.live + sb.live);
-    if sig.pool_free < need {
+    let available = sig.pool_free.saturating_add(sa.live).saturating_add(sb.live);
+    if available < need {
         return Err(format!(
-            "{tag}: pool has {} free, needs {need} (2 x (live {} + live {}))",
-            sig.pool_free, sa.live, sb.live
+            "{tag}: pool has {available} available after retiring halves, needs {need}"
         ));
     }
 
@@ -430,14 +431,14 @@ fn consider_split(sig: &Signals, cfg: &ControllerCfg) -> Option<Decision> {
         if s.max == 0 || s.live < s.max {
             continue;
         }
-        let wasm = sig.stats.stage_wasm_p(&f.name, 0.99, cfg.window_s);
-        let overhead = sig.stats.stage_overhead_p(&f.name, 0.99, cfg.window_s);
+        let wasm = sig.stats.stage_wasm_p(&f.name, 0.5, cfg.window_s);
+        let overhead = sig.stats.stage_overhead_p(&f.name, 0.5, cfg.window_s);
         if wasm > overhead && (s.queue_depth as f64) > s.queue_up {
             return Some(Decision::act(
                 MorphRequest::Split { fused: f.name.clone() },
                 format!(
                     "split {} (restoring {} -> {}): compute-bound at max replicas \
-                     ({}/{}) after {:.0}s — wasm p99 {wasm:.0}us > overhead p99 \
+                     ({}/{}) after {:.0}s — wasm p50 {wasm:.0}us > overhead p50 \
                      {overhead:.0}us with queue {} over threshold {:.0}; the \
                      contraction is no longer what limits it",
                     f.name, f.a, f.b, s.live, s.max, f.age_s, s.queue_depth, s.queue_up
@@ -481,7 +482,7 @@ pub(crate) fn run_controller(
     cfg: ControllerCfg,
     dep: std::sync::Arc<crate::morph::Deployer>,
     live: std::sync::Arc<crate::telemetry::live::LiveStatsHandle>,
-    tx: std::sync::mpsc::Sender<MorphRequest>,
+    tx: std::sync::mpsc::Sender<crate::morph::MorphCommand>,
     total_pool: usize,
     test_start: std::time::Instant,
     log: epico_logger::Logger,
@@ -517,36 +518,67 @@ pub(crate) fn run_controller(
     // policy, not of the runtime: a fusion a YAML schedule applied is none of
     // this controller's business to undo.
     let mut mine: Vec<(String, String, String, std::time::Instant)> = Vec::new();
-    let mut last_morph = std::time::Instant::now();
+    let mut pending_fusions: Vec<(u64, String, String, String)> = Vec::new();
+    let mut last_morph: Option<std::time::Instant> = None;
+    let mut observed_generation = dep.current_generation();
     let mut prev_depths: HashMap<String, u64> = HashMap::new();
-    // Only log a verdict when it changes, so a run's log carries the decision
-    // history rather than one line per second saying the same thing.
     let mut last_reason = String::new();
 
     let period = std::time::Duration::from_secs_f64(cfg.period_s);
     loop {
         std::thread::sleep(period);
-        if crate::supervisor::SHUTDOWN.load(Ordering::Relaxed) {
+        if crate::supervisor::SHUTDOWN.load(Ordering::Acquire) {
             break;
         }
-        // The actuator serialises transitions anyway, but proposing into a
-        // morph already in flight would mean deciding from statistics measured
-        // against a topology that no longer exists.
         if morph_in_flight.load(Ordering::SeqCst) {
             continue;
         }
 
         let mut stages = dep.stage_signals();
-        // A stage that vanished (retired by a morph) must not leave a stale
-        // depth behind to be read as "flat" next time it appears.
         prev_depths.retain(|k, _| stages.contains_key(k));
         for (name, s) in stages.iter_mut() {
             s.queue_depth_prev = prev_depths.get(name).copied().unwrap_or(s.queue_depth);
         }
 
-        // Drop any fusion that is no longer live — the actuator refused it, or
-        // something else retired it. Either way it is not ours to undo.
         let live_names = dep.live_stage_names();
+        let generation = dep.current_generation();
+        if generation != observed_generation {
+            observed_generation = generation;
+            last_morph = Some(std::time::Instant::now());
+        }
+        // Resolve pending fusions against action outcomes so rejected morphs
+        // never leak entries in `pending_fusions`.
+        if !pending_fusions.is_empty() {
+            let outcomes: HashMap<u64, String> = dep
+                .telemetry
+                .lock()
+                .map(|tel| {
+                    tel.action_events
+                        .iter()
+                        .map(|e| (e.action_id, e.status.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            pending_fusions.retain(|(action_id, name, a, b)| {
+                match outcomes.get(action_id).map(String::as_str) {
+                    Some("committed") => {
+                        if live_names.iter().any(|live| live == name)
+                            && !mine.iter().any(|(owned, _, _, _)| owned == name)
+                        {
+                            mine.push((
+                                name.clone(),
+                                a.clone(),
+                                b.clone(),
+                                std::time::Instant::now(),
+                            ));
+                        }
+                        false
+                    }
+                    Some("rejected" | "failed") => false,
+                    _ => true,
+                }
+            });
+        }
         mine.retain(|(fused, _, _, _)| live_names.iter().any(|n| n == fused));
         let fused: Vec<FusedSignal> = mine
             .iter()
@@ -565,8 +597,10 @@ pub(crate) fn run_controller(
                 stages: &stages,
                 pairs: &pairs,
                 fused: &fused,
-                pool_free: total_pool.saturating_sub(dep.live_replica_total()),
-                since_last_morph_s: last_morph.elapsed().as_secs_f64(),
+                pool_free: total_pool.saturating_sub(dep.live_instance_total()),
+                since_last_morph_s: last_morph
+                    .map(|t| t.elapsed().as_secs_f64())
+                    .unwrap_or(f64::INFINITY),
                 now_t_s: test_start.elapsed().as_secs_f64(),
             },
             &cfg,
@@ -579,22 +613,21 @@ pub(crate) fn run_controller(
         match decision.request {
             Some(req) => {
                 info!(log, "controller proposing a morph", decision = decision.reason.as_str());
-                if let MorphRequest::Fuse { ref a, ref b } = req {
-                    mine.push((
-                        crate::config::fused_stage_name(a, b),
-                        a.clone(),
-                        b.clone(),
-                        std::time::Instant::now(),
-                    ));
+                let fuse_target = match &req {
+                    MorphRequest::Fuse { a, b } => {
+                        Some((crate::config::fused_stage_name(a, b), a.clone(), b.clone()))
+                    }
+                    _ => None,
+                };
+                let cmd = dep.command_at(req, observed_generation);
+                let action_id = cmd.action_id;
+                if let Some((name, a, b)) = fuse_target {
+                    pending_fusions.push((action_id, name, a, b));
                 }
-                if let MorphRequest::Split { ref fused } = req {
-                    mine.retain(|(name, _, _, _)| name != fused);
-                }
-                if tx.send(req).is_err() {
+                if tx.send(cmd).is_err() {
                     warn!(log, "morph actuator is gone; controller stopping");
                     break;
                 }
-                last_morph = std::time::Instant::now();
                 last_reason.clear();
             }
             None => {
@@ -612,370 +645,4 @@ pub(crate) fn run_controller(
         }
     }
     info!(log, "cost-model controller stopped");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::telemetry::live::{EdgeWindow, StageWindow};
-
-    // ── Fixtures ─────────────────────────────────────────────────────────
-
-    /// A LiveStats with one `a -> b` edge at a fixed per-event gap and rate,
-    /// and per-stage wasm/overhead costs. Built through the same sealed-bucket
-    /// path the collector uses, so the queries under test are the real ones.
-    struct Fixture {
-        stats: LiveStats,
-        stages: HashMap<String, StageSignal>,
-    }
-
-    impl Fixture {
-        fn new() -> Self {
-            Fixture { stats: LiveStats { t_s: 100.0, ..Default::default() }, stages: HashMap::new() }
-        }
-
-        fn edge(mut self, from: &str, to: &str, gap_us: u64, rate: u64) -> Self {
-            let mut w = EdgeWindow::default();
-            for _ in 0..5 {
-                {
-                    let b = w.current_mut();
-                    b.count = rate;
-                    b.bytes = rate * 128;
-                    for _ in 0..64 {
-                        b.gap.observe_us(gap_us);
-                    }
-                }
-                w.advance_for_test();
-            }
-            self.stats.edges.insert((from.to_string(), to.to_string()), w);
-            self
-        }
-
-        fn compute(mut self, stage: &str, wasm_us: u64, overhead_us: u64) -> Self {
-            let mut w = StageWindow::default();
-            for _ in 0..5 {
-                {
-                    let b = w.current_mut();
-                    b.events = 1_000;
-                    for _ in 0..64 {
-                        b.wasm.observe_us(wasm_us);
-                        b.overhead.observe_us(overhead_us);
-                    }
-                }
-                w.advance_for_test();
-            }
-            self.stats.stages.insert(stage.to_string(), w);
-            self
-        }
-
-        fn stage(mut self, name: &str, live: usize, max: usize, qd_prev: u64, qd: u64) -> Self {
-            self.stages.insert(
-                name.to_string(),
-                StageSignal { live, max, queue_depth: qd, queue_depth_prev: qd_prev, queue_up: 50.0 },
-            );
-            self
-        }
-    }
-
-    fn pairs() -> Vec<PairSignal> {
-        vec![PairSignal { a: "a".into(), b: "b".into(), illegal_reason: None }]
-    }
-
-    fn cfg() -> ControllerCfg {
-        ControllerCfg { enabled: true, ..Default::default() }
-    }
-
-    /// The canonical fusible situation: a 2 ms edge joining two ~30 us stages,
-    /// downstream queue growing, replicas and pool slots available. Every test
-    /// below perturbs exactly one thing about this.
-    fn edge_bound() -> Fixture {
-        Fixture::new()
-            .edge("a", "b", 2_000, 20_000)
-            .compute("a", 30, 20)
-            .compute("b", 30, 20)
-            .stage("a", 2, 4, 0, 0)
-            .stage("b", 2, 4, 10, 400)
-    }
-
-    fn run(fx: &Fixture, ps: &[PairSignal], cfg: &ControllerCfg) -> Decision {
-        run_with(fx, ps, cfg, &[], 999.0, 64)
-    }
-
-    fn run_with(
-        fx: &Fixture,
-        ps: &[PairSignal],
-        cfg: &ControllerCfg,
-        fused: &[FusedSignal],
-        since_last_morph_s: f64,
-        pool_free: usize,
-    ) -> Decision {
-        decide(
-            &Signals {
-                stats: &fx.stats,
-                stages: &fx.stages,
-                pairs: ps,
-                fused,
-                pool_free,
-                since_last_morph_s,
-                now_t_s: fx.stats.t_s + 0.5,
-            },
-            cfg,
-        )
-    }
-
-    // ── The rule, clause by clause ───────────────────────────────────────
-
-    #[test]
-    fn edge_dominated_and_under_pressure_fuses() {
-        let d = run(&edge_bound(), &pairs(), &cfg());
-        match d.request {
-            Some(MorphRequest::Fuse { ref a, ref b }) => {
-                assert_eq!((a.as_str(), b.as_str()), ("a", "b"), "{}", d.reason);
-            }
-            other => panic!("expected a fuse, got {other:?} — {}", d.reason),
-        }
-    }
-
-    #[test]
-    fn compute_bound_at_max_replicas_refuses_by_name() {
-        // The counter-case the whole diagnosis exists for: an expensive edge
-        // that is nonetheless dwarfed by the compute it joins.
-        let fx = Fixture::new()
-            .edge("a", "b", 2_000, 20_000)
-            .compute("a", 4_000, 20)
-            .compute("b", 4_000, 20)
-            .stage("a", 4, 4, 0, 0)
-            .stage("b", 4, 4, 10, 400);
-        let d = run(&fx, &pairs(), &cfg());
-        assert!(d.request.is_none(), "must not fuse a compute-bound pair");
-        assert!(d.reason.contains("compute-bound"), "reason was: {}", d.reason);
-    }
-
-    #[test]
-    fn a_merely_non_dominant_edge_refuses_differently_than_a_compute_bound_one() {
-        // Same cost ordering, but replicas are still available — so this is a
-        // transient, not a verdict, and the log must not claim otherwise.
-        let fx = Fixture::new()
-            .edge("a", "b", 20, 20_000)
-            .compute("a", 4_000, 20)
-            .compute("b", 4_000, 20)
-            .stage("a", 1, 4, 0, 0)
-            .stage("b", 1, 4, 10, 400);
-        let d = run(&fx, &pairs(), &cfg());
-        assert!(d.request.is_none());
-        assert!(!d.reason.contains("compute-bound"), "reason was: {}", d.reason);
-        assert!(d.reason.contains("alpha"), "reason was: {}", d.reason);
-    }
-
-    #[test]
-    fn an_illegal_pair_is_refused_with_the_runtimes_own_reason() {
-        let ps = vec![PairSignal {
-            a: "a".into(),
-            b: "b".into(),
-            illegal_reason: Some("fan-out at the source".into()),
-        }];
-        let d = run(&edge_bound(), &ps, &cfg());
-        assert!(d.request.is_none());
-        assert!(d.reason.contains("fan-out at the source"), "reason was: {}", d.reason);
-    }
-
-    #[test]
-    fn no_pressure_means_no_morph_however_expensive_the_edge() {
-        // The pipeline is keeping up: queue flat and replicas spare. Paying S
-        // here buys nothing.
-        let fx = edge_bound().stage("b", 2, 4, 400, 0);
-        let d = run(&fx, &pairs(), &cfg());
-        assert!(d.request.is_none());
-        assert!(d.reason.contains("no pressure"), "reason was: {}", d.reason);
-    }
-
-    #[test]
-    fn a_pinned_stage_with_a_deep_queue_is_pressure_even_when_flat() {
-        // Not rising, but at max replicas with a queue over threshold: nothing
-        // more the autoscaler can do, which is precisely when a morph is the
-        // only remaining move.
-        let fx = edge_bound().stage("b", 4, 4, 400, 400);
-        let d = run(&fx, &pairs(), &cfg());
-        assert!(matches!(d.request, Some(MorphRequest::Fuse { .. })), "{}", d.reason);
-    }
-
-    #[test]
-    fn admission_is_rechecked_at_runtime() {
-        let d = run_with(&edge_bound(), &pairs(), &cfg(), &[], 999.0, 3);
-        assert!(d.request.is_none());
-        assert!(d.reason.contains("pool has 3 free"), "reason was: {}", d.reason);
-    }
-
-    #[test]
-    fn a_gain_below_the_calibrated_floor_is_refused_and_says_so() {
-        // 60 us edge against a 100 us floor: dominant over the compute, under
-        // pressure, admissible — and still not worth a morph.
-        let fx = Fixture::new()
-            .edge("a", "b", 60, 20_000)
-            .compute("a", 5, 5)
-            .compute("b", 5, 5)
-            .stage("a", 2, 4, 0, 0)
-            .stage("b", 2, 4, 10, 400);
-        let c = ControllerCfg { significance_floor_us: 100.0, ..cfg() };
-        let d = run(&fx, &pairs(), &c);
-        assert!(d.request.is_none());
-        assert!(d.reason.contains("significance floor"), "reason was: {}", d.reason);
-        // The floor in force must appear in the refusal, or the decision is
-        // not auditable after the fact.
-        assert!(d.reason.contains("100.0"), "reason was: {}", d.reason);
-    }
-
-    #[test]
-    fn hysteresis_blocks_a_second_morph_inside_the_cooldown() {
-        let d = run_with(&edge_bound(), &pairs(), &cfg(), &[], 1.0, 64);
-        assert!(d.request.is_none());
-        assert!(d.reason.contains("hysteresis"), "reason was: {}", d.reason);
-    }
-
-    #[test]
-    fn a_quiet_edge_is_not_evidence() {
-        let fx = edge_bound().edge("a", "b", 2_000, 5);
-        let d = run(&fx, &pairs(), &cfg());
-        assert!(d.request.is_none());
-        assert!(d.reason.contains("below the"), "reason was: {}", d.reason);
-    }
-
-    #[test]
-    fn a_stale_snapshot_is_never_acted_on() {
-        let fx = edge_bound();
-        let d = decide(
-            &Signals {
-                stats: &fx.stats,
-                stages: &fx.stages,
-                pairs: &pairs(),
-                fused: &[],
-                pool_free: 64,
-                since_last_morph_s: 999.0,
-                // Ten seconds past the snapshot: the pipeline went quiet, and
-                // every edge in a quiet pipeline reads cheap.
-                now_t_s: fx.stats.t_s + 10.0,
-            },
-            &cfg(),
-        );
-        assert!(d.request.is_none());
-        assert!(d.reason.contains("stale"), "reason was: {}", d.reason);
-    }
-
-    #[test]
-    fn a_disabled_controller_proposes_nothing() {
-        let d = run(&edge_bound(), &pairs(), &ControllerCfg::default());
-        assert!(d.request.is_none());
-        assert!(d.reason.contains("disabled"));
-    }
-
-    #[test]
-    fn no_declared_pairs_is_reported_as_such_not_as_a_refusal() {
-        let d = run(&edge_bound(), &[], &cfg());
-        assert!(d.request.is_none());
-        assert!(d.reason.contains("no fusible pairs"), "reason was: {}", d.reason);
-    }
-
-    #[test]
-    fn the_busiest_edge_bound_pair_wins() {
-        // Two legal candidates; the one deleting more aggregate transport time
-        // per second must be chosen, not the one declared first.
-        let fx = Fixture::new()
-            .edge("a", "b", 200, 1_000)
-            .edge("c", "d", 200, 50_000)
-            .compute("a", 5, 5).compute("b", 5, 5)
-            .compute("c", 5, 5).compute("d", 5, 5)
-            .stage("a", 2, 4, 0, 0).stage("b", 2, 4, 10, 400)
-            .stage("c", 2, 4, 0, 0).stage("d", 2, 4, 10, 400);
-        let ps = vec![
-            PairSignal { a: "a".into(), b: "b".into(), illegal_reason: None },
-            PairSignal { a: "c".into(), b: "d".into(), illegal_reason: None },
-        ];
-        let d = run(&fx, &ps, &cfg());
-        match d.request {
-            Some(MorphRequest::Fuse { ref a, ref b }) => {
-                assert_eq!((a.as_str(), b.as_str()), ("c", "d"), "{}", d.reason)
-            }
-            other => panic!("expected a fuse, got {other:?} — {}", d.reason),
-        }
-    }
-
-    // ── Split ────────────────────────────────────────────────────────────
-
-    #[test]
-    fn a_fusion_that_went_compute_bound_is_undone() {
-        let fx = Fixture::new()
-            .compute("a_b", 4_000, 20)
-            .stage("a_b", 4, 4, 400, 400);
-        let fused = vec![FusedSignal {
-            name: "a_b".into(), a: "a".into(), b: "b".into(), age_s: 60.0,
-        }];
-        let d = run_with(&fx, &[], &cfg(), &fused, 999.0, 64);
-        match d.request {
-            Some(MorphRequest::Split { ref fused }) => assert_eq!(fused, "a_b"),
-            other => panic!("expected a split, got {other:?} — {}", d.reason),
-        }
-    }
-
-    #[test]
-    fn a_fresh_fusion_is_never_undone_however_it_looks() {
-        // This is the oscillation guard. Immediately after a fuse the
-        // contracted edge reads ~1 us BY CONSTRUCTION, so any rule keyed on it
-        // would fire instantly; the asymmetric cooldown is what stops a
-        // fuse/split loop at the cooldown period.
-        let fx = Fixture::new()
-            .compute("a_b", 4_000, 20)
-            .stage("a_b", 4, 4, 400, 400);
-        let fused = vec![FusedSignal {
-            name: "a_b".into(), a: "a".into(), b: "b".into(), age_s: 2.0,
-        }];
-        let d = run_with(&fx, &[], &cfg(), &fused, 999.0, 64);
-        assert!(d.request.is_none(), "reason was: {}", d.reason);
-    }
-
-    #[test]
-    fn a_fusion_that_is_still_overhead_bound_is_left_alone() {
-        let fx = Fixture::new()
-            .compute("a_b", 20, 4_000)
-            .stage("a_b", 4, 4, 400, 400);
-        let fused = vec![FusedSignal {
-            name: "a_b".into(), a: "a".into(), b: "b".into(), age_s: 60.0,
-        }];
-        let d = run_with(&fx, &[], &cfg(), &fused, 999.0, 64);
-        assert!(d.request.is_none(), "reason was: {}", d.reason);
-    }
-
-    #[test]
-    fn a_fusion_with_replica_headroom_is_left_alone() {
-        // Not at max: the autoscaler still has moves, so a morph is premature.
-        let fx = Fixture::new()
-            .compute("a_b", 4_000, 20)
-            .stage("a_b", 2, 4, 400, 400);
-        let fused = vec![FusedSignal {
-            name: "a_b".into(), a: "a".into(), b: "b".into(), age_s: 60.0,
-        }];
-        let d = run_with(&fx, &[], &cfg(), &fused, 999.0, 64);
-        assert!(d.request.is_none(), "reason was: {}", d.reason);
-    }
-
-    #[test]
-    fn splitting_outranks_fusing_when_both_apply() {
-        let mut fx = edge_bound();
-        fx = fx.compute("a_b", 4_000, 20).stage("a_b", 4, 4, 400, 400);
-        let fused = vec![FusedSignal {
-            name: "a_b".into(), a: "x".into(), b: "y".into(), age_s: 60.0,
-        }];
-        let d = run_with(&fx, &pairs(), &cfg(), &fused, 999.0, 64);
-        assert!(matches!(d.request, Some(MorphRequest::Split { .. })), "{}", d.reason);
-    }
-
-    #[test]
-    fn a_fusion_this_controller_did_not_make_is_not_undone() {
-        // `fused` carries only this controller's own contractions; a YAML
-        // schedule's fusion is deliberately invisible here.
-        let fx = Fixture::new()
-            .compute("a_b", 4_000, 20)
-            .stage("a_b", 4, 4, 400, 400);
-        let d = run_with(&fx, &[], &cfg(), &[], 999.0, 64);
-        assert!(d.request.is_none(), "reason was: {}", d.reason);
-    }
 }

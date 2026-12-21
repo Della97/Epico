@@ -120,14 +120,6 @@ def main():
         print(f"  {'transport':<10}{'codec':<8}{'p50':>9}{'p99':>9}{'p999':>9}{'mean':>9}"
               f"{'relay_sd':>10}{'fwd_sd':>9}{'achieved':>10}")
 
-        def serde_disp(t, val):
-            # serde telemetry rides the dispatcher credit channel; the in-process
-            # spine skips it, so suppress the misleading 0.000.
-            if t in ("mpmc", "spsc") and (val is None or val == 0):
-                return "—"
-            return fmt(val)
-
-        any_inproc_serde = False
         loadgen_limited, saturating = [], []
         for t in ltps:
             for c in lcodecs:
@@ -136,9 +128,7 @@ def main():
                 def serde(stage):
                     return med([get(s, "worker_timing", stage, "serde_us", "p50") for s in runs])
                 ach = med([get(s, "throughput", "sustained_eps") for s in runs])
-                rs, fs = serde_disp(t, serde("relay")), serde_disp(t, serde("forward"))
-                if rs == "—" or fs == "—":
-                    any_inproc_serde = True
+                rs, fs = fmt(serde("relay")), fmt(serde("forward"))
                 print(f"  {t:<10}{c:<8}{fmt(e('p50')):>9}{fmt(e('p99')):>9}{fmt(e('p999')):>9}"
                       f"{fmt(e('mean')):>9}{rs:>10}{fs:>9}{fmt(ach,0):>10}")
                 # classify: offered-rate-limited (loadgen) vs pipeline-saturated,
@@ -150,9 +140,6 @@ def main():
                     else:
                         saturating.append(f"{t}/{c} ({ach:.0f})")
 
-        if any_inproc_serde:
-            print("\n  '—' serde: per-stage serde timing rides the dispatcher credit channel,")
-            print("      which the in-process spine skips. e2e above is unaffected/valid.")
         if loadgen_limited:
             print(f"\n  (note) achieved ≈ {offered:.0f}-offered but well under each transport's")
             print(f"         throughput ceiling for {len(loadgen_limited)} cells → OFFERED-RATE-LIMITED by the")

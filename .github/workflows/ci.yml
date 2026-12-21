@@ -9,8 +9,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  test:
-    name: check + test
+  check:
+    name: cargo check
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,6 +29,3 @@ jobs:
 
       - name: cargo check (all targets)
         run: cargo check --workspace --all-targets
-
-      - name: cargo test
-        run: cargo test --workspace

@@ -17,28 +17,31 @@
 //! # End-of-stream (EOS)
 //!
 //! In `tp` mode the loadgen emits an EOS marker after the requested
-//! `--count` events have been pushed. The marker is a JSON payload with
-//! a sentinel field:
+//! `--count` events have been pushed. The marker uses `epico-wire`'s bounded
+//! binary control frame; its inner protocol payload is JSON:
 //!
-//!     {"__epico_eos": true,
+//!     {"__epico_control":{"version":1,"kind":"eos","topology_generation":0},
 //!      "loadgen_sent":  <count>,
 //!      "expected_count":<count>,
 //!      "loadgen_done_ts": <unix_secs_f64>}
 //!
-//! The agent's collector and every worker recognize this field, forward
-//! it unchanged to the next stage, and treat it as the signal that the
-//! stream is finished. The collector additionally triggers agent shutdown
-//! so `epico run` returns a clean exit code.
+//! Workers recognize only the complete transport discriminator and validate
+//! the inner version/type. Each logical stage drains all replicas, stamps its
+//! identity, and forwards the marker.
+//! The collector shuts the agent down only after every expected terminal has
+//! completed. Unframed legacy `__epico_eos` and `__epico_control` application
+//! fields remain ordinary data. Malformed/unsupported framed control fails the
+//! run, and control payloads larger than 64 KiB are rejected by the producer.
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use epico_logger::Logger;
-use epico_logger::{error, info};
+use epico_logger::{error, info, wall_now, Logger};
 use rand::Rng;
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 // ============================================================================
 // CLI
@@ -71,9 +74,21 @@ struct Args {
     #[arg(long, default_value_t = 100)]
     sensors: usize,
 
-    /// Load profile: steady | ramp | burst | wave | tp
+    /// Load profile: steady | ramp | burst | wave | trace | tp | pulse
     #[arg(long, default_value = "steady")]
     profile: String,
+
+    /// (trace profile) CSV file of per-second arrival-rate samples (e.g.
+    /// `sec,active_jobs,norm_rate`). The last numeric column is normalized to
+    /// [0, 1] and scaled so its peak equals `--rate`.
+    #[arg(long)]
+    trace_file: Option<PathBuf>,
+
+    /// Optional CSV file of real telemetry payloads to replay instead of
+    /// synthetic random-walk sensors (columns: node_id,partition,job_state,
+    /// job_id,num_nodes,num_gpus,node_power_w,cpu_power_w,mem_power_w,is_anomaly).
+    #[arg(long)]
+    payload_file: Option<PathBuf>,
 
     /// (tp profile) Total events to send before emitting EOS.
     #[arg(long, default_value_t = 1_000_000)]
@@ -113,15 +128,6 @@ struct Args {
     #[arg(long, default_value_t = 5.0)]
     pulse_idle_s: f64,
 
-    /// Force entry to be ipc/tcp regardless of config. For benchmarking.
-    #[arg(long)]
-    force_entry_scheme: Option<String>,
-
-    /// External entry-point override (rarely used; only relevant when the
-    /// loadgen connects to a non-epico ingress for cross-stack tests).
-    #[arg(long)]
-    external_entry: Option<String>,
-
     /// (tp profile) Reuse ONE pre-serialized event buffer instead of
     /// generating a fresh event per send. Removes the loadgen's per-event
     /// rng + serde cost (~10-15 us) so a single producer thread can saturate
@@ -132,8 +138,9 @@ struct Args {
 
     /// Emit events in Epico's binary envelope format instead of JSON. The host
     /// sniffs the format per event (magic byte), so this removes the
-    /// first-stage JSON parse on the saturating spine. EOS stays JSON either
-    /// way. Can also be set via `source: { format: binary }` in the config.
+    /// first-stage JSON parse on the saturating spine. EOS uses its own framed
+    /// transport message either way. Can also be set via
+    /// `source: { format: binary }` in the config.
     #[arg(long)]
     binary: bool,
 
@@ -145,7 +152,7 @@ struct Args {
     key_field: String,
 }
 
-/// On-wire encoding for domain events. EOS markers are always JSON.
+/// On-wire encoding for domain events. EOS has an independent wire frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WireFormat {
     Json,
@@ -156,36 +163,51 @@ enum WireFormat {
 // Time helpers
 // ============================================================================
 
-fn wall_now() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs_f64()
-}
-
 fn perf_now() -> f64 {
-    // Monotonic seconds since some unspecified epoch. Used internally for
+    // Monotonic seconds since a fixed process-local epoch. Used internally for
     // per-hop latency math where wall-clock drift would corrupt results.
-    let dur = Instant::now().elapsed();
-    dur.as_secs_f64()
+    static PERF_EPOCH: OnceLock<Instant> = OnceLock::new();
+    PERF_EPOCH.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
 // ============================================================================
 // Config parsing (runtime.yaml from CLI) — minimal subset
 //
-// We parse the YAML as a generic `serde_yaml::Value` and pluck out only the
-// fields the loadgen needs (entry-stage ingress URI, push port, stage names).
-// This avoids pulling in `serde` as a direct dependency just for one tiny
-// struct, and is forgiving of unknown fields the CLI may add.
+// We parse the YAML once as a generic `serde_yaml::Value` and pluck out only
+// the fields the loadgen needs (entry-stage ingress URI, stage names, source
+// format).
 // ============================================================================
 
-fn load_entry_addr(path: &str) -> Result<(String, u16, Vec<String>)> {
+struct LoadedConfig {
+    entry_uri: String,
+    stage_names: Vec<String>,
+    source_binary: bool,
+}
+
+fn load_config(path: &str) -> Result<LoadedConfig> {
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("opening {path}"))?;
     let yaml: serde_yaml::Value = serde_yaml::from_str(&raw)
         .with_context(|| format!("parsing {path}"))?;
 
-    let pipeline = yaml.get("pipeline")
+    let is_binary = |s: &str| {
+        let t = s.trim();
+        t.eq_ignore_ascii_case("binary") || t.eq_ignore_ascii_case("epico-binary")
+    };
+    let source_binary = yaml
+        .get("source_format")
+        .and_then(|f| f.as_str())
+        .map(is_binary)
+        .unwrap_or(false)
+        || yaml
+            .get("source")
+            .and_then(|s| s.get("format"))
+            .and_then(|f| f.as_str())
+            .map(is_binary)
+            .unwrap_or(false);
+
+    let pipeline = yaml
+        .get("pipeline")
         .and_then(|v| v.as_sequence())
         .ok_or_else(|| anyhow::anyhow!("config {} has no pipeline", path))?;
 
@@ -193,57 +215,72 @@ fn load_entry_addr(path: &str) -> Result<(String, u16, Vec<String>)> {
         bail!("config {} has empty pipeline", path);
     }
 
-    let stage_names: Vec<String> = pipeline.iter()
+    let stage_names: Vec<String> = pipeline
+        .iter()
         .filter_map(|s| s.get("name").and_then(|v| v.as_str()).map(String::from))
         .collect();
 
-    // Prefer the first stage's `ingress` field; fall back to the first
-    // dispatcher's `push_uri` if the stage doesn't have one.
-    let entry_stage = &pipeline[0];
+    // 1. Explicit top-level `ingress:` URI (emitted by `epico build`).
+    if let Some(uri) = yaml.get("ingress").and_then(|v| v.as_str()) {
+        return Ok(LoadedConfig {
+            entry_uri: uri.to_string(),
+            stage_names,
+            source_binary,
+        });
+    }
+
+    // 2. Identify the actual in-degree-0 entry stage (not referenced in any
+    //    other stage's `downstream`) so DAG pipelines whose YAML order doesn't
+    //    list the root first still connect to the true entry stage.
+    let mut non_entry: HashSet<&str> = HashSet::new();
+    for s in pipeline {
+        if let Some(ds) = s.get("downstream").and_then(|v| v.as_sequence()) {
+            for d in ds {
+                if let Some(name) = d.as_str() {
+                    non_entry.insert(name);
+                }
+            }
+        }
+    }
+    let entry_stage = pipeline
+        .iter()
+        .find(|s| {
+            s.get("name")
+                .and_then(|v| v.as_str())
+                .map(|n| !non_entry.contains(n))
+                .unwrap_or(false)
+        })
+        .unwrap_or(&pipeline[0]);
+
     if let Some(uri) = entry_stage.get("ingress").and_then(|v| v.as_str()) {
-        return Ok((uri.to_string(), 0, stage_names));
+        return Ok(LoadedConfig {
+            entry_uri: uri.to_string(),
+            stage_names,
+            source_binary,
+        });
     }
 
     if let Some(dispatchers) = yaml.get("dispatchers").and_then(|v| v.as_sequence()) {
-        if let Some(d) = dispatchers.first() {
+        let entry_name = entry_stage.get("name").and_then(|v| v.as_str());
+        let matching_disp = entry_name
+            .and_then(|name| {
+                dispatchers
+                    .iter()
+                    .find(|d| d.get("name").and_then(|v| v.as_str()) == Some(name))
+            })
+            .or_else(|| dispatchers.first());
+        if let Some(d) = matching_disp {
             if let Some(uri) = d.get("push_uri").and_then(|v| v.as_str()) {
-                let port = d.get("push_port")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as u16;
-                return Ok((uri.to_string(), port, stage_names));
+                return Ok(LoadedConfig {
+                    entry_uri: uri.to_string(),
+                    stage_names,
+                    source_binary,
+                });
             }
         }
     }
 
     bail!("could not derive entry ingress URI from {path}");
-}
-
-/// Returns true when the config requests binary domain events. Accepts either
-/// the runtime.yaml top-level key `source_format: binary` (emitted by the CLI)
-/// or a nested `source: { format: binary }`. Missing/unknown → false (JSON).
-/// The `--binary` CLI flag ORs with this; either turns binary emission on.
-fn yaml_source_binary(path: &str) -> bool {
-    let Ok(raw) = std::fs::read_to_string(path) else { return false };
-    let Ok(yaml) = serde_yaml::from_str::<serde_yaml::Value>(&raw) else { return false };
-    let is_binary = |s: &str| {
-        let t = s.trim();
-        t.eq_ignore_ascii_case("binary") || t.eq_ignore_ascii_case("epico-binary")
-    };
-    // Top-level (runtime.yaml) form.
-    if yaml
-        .get("source_format")
-        .and_then(|f| f.as_str())
-        .map(is_binary)
-        .unwrap_or(false)
-    {
-        return true;
-    }
-    // Nested (raw pipeline) form.
-    yaml.get("source")
-        .and_then(|s| s.get("format"))
-        .and_then(|f| f.as_str())
-        .map(is_binary)
-        .unwrap_or(false)
 }
 
 // ============================================================================
@@ -347,25 +384,160 @@ impl Sensor {
                 .str_field("unit", st.unit)
                 .f64_field("value", value)
                 .bool_field("is_anomaly", is_anomaly)
-                .finish(),
+                .finish()
+                .expect("generated sensor event must fit the Epico wire limits"),
         };
 
         (bytes, is_anomaly)
     }
 }
 
-/// Build the canonical EOS marker payload. The runtime detects EOS via the
-/// top-level boolean field `__epico_eos`; any other fields are advisory
-/// metadata that travels with the marker for diagnostics.
+// ============================================================================
+// Real dataset replay (trace rate curve + telemetry payloads)
+// ============================================================================
+
+struct TracePayload {
+    node_id:      String,
+    partition:    String,
+    job_state:    String,
+    job_id:       u64,
+    num_nodes:    u64,
+    num_gpus:     u64,
+    node_power_w: f64,
+    cpu_power_w:  f64,
+    mem_power_w:  f64,
+    is_anomaly:   bool,
+}
+
+impl TracePayload {
+    fn encode(&self, seq: u64, fmt: WireFormat, key_field: &str) -> (Vec<u8>, bool) {
+        let now_wall = wall_now();
+        let now_perf = perf_now();
+        let bytes = match fmt {
+            WireFormat::Json => serde_json::to_vec(&serde_json::json!({
+                "bench_ts":      now_perf,
+                "bench_ts_wall": now_wall,
+                "bench_seq":     seq,
+                "node_id":       self.node_id,
+                "partition":     self.partition,
+                "job_state":     self.job_state,
+                "job_id":        self.job_id,
+                "num_nodes":     self.num_nodes,
+                "num_gpus":      self.num_gpus,
+                "node_power_w":  self.node_power_w,
+                "cpu_power_w":   self.cpu_power_w,
+                "mem_power_w":   self.mem_power_w,
+                "is_anomaly":    self.is_anomaly,
+            }))
+            .unwrap_or_default(),
+            WireFormat::Binary => epico_wire::EventBuilder::new()
+                .ts_wall(now_wall)
+                .ts(now_perf)
+                .seq(seq)
+                .key_hash(epico_wire::fnv1a64(match key_field {
+                    "partition" => self.partition.as_bytes(),
+                    "job_state" => self.job_state.as_bytes(),
+                    _           => self.node_id.as_bytes(),
+                }))
+                .str_field("node_id", self.node_id.as_str())
+                .str_field("partition", self.partition.as_str())
+                .str_field("job_state", self.job_state.as_str())
+                .u64_field("job_id", self.job_id)
+                .u64_field("num_nodes", self.num_nodes)
+                .u64_field("num_gpus", self.num_gpus)
+                .f64_field("node_power_w", self.node_power_w)
+                .f64_field("cpu_power_w", self.cpu_power_w)
+                .f64_field("mem_power_w", self.mem_power_w)
+                .bool_field("is_anomaly", self.is_anomaly)
+                .finish()
+                .expect("trace payload event must fit the Epico wire limits"),
+        };
+        (bytes, self.is_anomaly)
+    }
+}
+
+fn load_trace_rates(path: &std::path::Path) -> Result<Vec<f64>> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading trace file {}", path.display()))?;
+    let mut vals = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let last = trimmed.rsplit(',').next().unwrap_or("").trim();
+        if let Ok(v) = last.parse::<f64>() {
+            if v.is_finite() && v >= 0.0 {
+                vals.push(v);
+            }
+        }
+    }
+    if vals.is_empty() {
+        bail!("trace file {} contains no numeric rate values", path.display());
+    }
+    let peak = vals.iter().copied().fold(0.0_f64, f64::max);
+    if peak <= 0.0 {
+        bail!("trace file {} has peak rate 0", path.display());
+    }
+    if peak > 1.0 {
+        for v in &mut vals {
+            *v /= peak;
+        }
+    }
+    Ok(vals)
+}
+
+fn load_payloads(path: &std::path::Path) -> Result<Vec<TracePayload>> {
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("reading payload file {}", path.display()))?;
+    let mut out = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split(',').collect();
+        if parts.len() < 10 {
+            continue;
+        }
+        // Skip header row.
+        if idx == 0 && parts[3].trim().parse::<u64>().is_err() {
+            continue;
+        }
+        let Ok(job_id) = parts[3].trim().parse::<u64>() else { continue };
+        let Ok(num_nodes) = parts[4].trim().parse::<u64>() else { continue };
+        let Ok(num_gpus) = parts[5].trim().parse::<u64>() else { continue };
+        let Ok(node_power_w) = parts[6].trim().parse::<f64>() else { continue };
+        let Ok(cpu_power_w) = parts[7].trim().parse::<f64>() else { continue };
+        let Ok(mem_power_w) = parts[8].trim().parse::<f64>() else { continue };
+        if !node_power_w.is_finite() || !cpu_power_w.is_finite() || !mem_power_w.is_finite() {
+            continue;
+        }
+        let is_anomaly = matches!(parts[9].trim(), "1" | "true" | "True" | "TRUE");
+        out.push(TracePayload {
+            node_id: parts[0].trim().to_string(),
+            partition: parts[1].trim().to_string(),
+            job_state: parts[2].trim().to_string(),
+            job_id,
+            num_nodes,
+            num_gpus,
+            node_power_w,
+            cpu_power_w,
+            mem_power_w,
+            is_anomaly,
+        });
+    }
+    if out.is_empty() {
+        bail!("payload file {} contained no valid rows", path.display());
+    }
+    Ok(out)
+}
+
+/// Build the canonical, versioned EOS protocol payload and wrap it in the
+/// shared bounded transport-control frame.
 fn eos_payload(loadgen_sent: u64, expected_count: u64) -> Vec<u8> {
-    serde_json::to_vec(&serde_json::json!({
-        "__epico_eos":     true,
-        "loadgen_sent":      loadgen_sent,
-        "expected_count":    expected_count,
-        "loadgen_done_ts":   wall_now(),
-        "loadgen_done_perf": perf_now(),
-    }))
-    .unwrap_or_default()
+    epico_wire::encode_eos_frame(loadgen_sent, expected_count, wall_now())
+        .expect("the fixed EOS control payload is below the framing limit")
 }
 
 // ============================================================================
@@ -383,28 +555,54 @@ struct ProfileArgs {
     burst_duration:   u64,
     wave_min:         u64,
     wave_period:      u64,
+    trace_rates:      Vec<f64>,
 }
 
 fn profile_rate(args: &ProfileArgs, elapsed: f64) -> u64 {
     match args.profile.as_str() {
+        "trace" => {
+            if args.trace_rates.is_empty() {
+                return args.rate;
+            }
+            let n = args.trace_rates.len();
+            let pos = elapsed.max(0.0);
+            let i0 = (pos.floor() as usize) % n;
+            let i1 = (i0 + 1) % n;
+            let frac = pos.fract();
+            let norm = args.trace_rates[i0] * (1.0 - frac) + args.trace_rates[i1] * frac;
+            (args.rate as f64 * norm).round().max(1.0) as u64
+        }
         "ramp" => {
+            if args.ramp_time == 0 {
+                return args.rate;
+            }
             let t = args.ramp_time as f64;
             if elapsed >= t {
                 args.rate
             } else {
-                (args.ramp_start as f64
-                    + (args.rate - args.ramp_start) as f64 * elapsed / t) as u64
+                let start = args.ramp_start as f64;
+                let end = args.rate as f64;
+                (start + (end - start) * (elapsed / t)).max(0.0) as u64
             }
         }
         "burst" => {
+            if args.burst_interval == 0 {
+                return args.rate;
+            }
             let interval = args.burst_interval as f64;
-            let dur      = args.burst_duration as f64;
+            let dur = args.burst_duration as f64;
             if elapsed % interval < dur { args.rate } else { args.burst_base_rate }
         }
         "wave" => {
+            if args.wave_period == 0 {
+                return args.rate;
+            }
             let t = (f64::sin(2.0 * std::f64::consts::PI * elapsed / args.wave_period as f64)
-                     + 1.0) / 2.0;
-            (args.wave_min as f64 + (args.rate - args.wave_min) as f64 * t) as u64
+                + 1.0)
+                / 2.0;
+            let lo = args.wave_min as f64;
+            let hi = args.rate as f64;
+            (lo + (hi - lo) * t).max(0.0) as u64
         }
         _ => args.rate, // steady (and tp; tp doesn't use this path)
     }
@@ -417,6 +615,11 @@ fn profile_description(args: &Args) -> String {
                            args.burst_base_rate, args.rate,
                            args.burst_interval, args.burst_duration),
         "wave"  => format!("wave {}–{} ev/s period {}s", args.wave_min, args.rate, args.wave_period),
+        "trace" => format!(
+            "trace peak={} ev/s file={}",
+            args.rate,
+            args.trace_file.as_ref().map(|p| p.display().to_string()).unwrap_or_default()
+        ),
         "tp"    => format!("throughput-max ({} events as fast as possible, then EOS)",
                            args.count),
         "pulse" => format!("pulse ({} events in bursts of {}, {}s idle between, then EOS)",
@@ -431,27 +634,38 @@ fn profile_description(args: &Args) -> String {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if args.sensors == 0 {
+        bail!("--sensors must be >= 1");
+    }
+    let trace_rates = if args.profile == "trace" {
+        let path = args
+            .trace_file
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("--profile trace requires --trace-file <path>"))?;
+        load_trace_rates(path)?
+    } else {
+        Vec::new()
+    };
+    let payloads = match args.payload_file.as_deref() {
+        Some(path) => Some(load_payloads(path)?),
+        None => None,
+    };
 
     let log = Logger::new("loadgen", &args.log_dir)
         .with_context(|| format!("opening log dir {}", args.log_dir.display()))?;
 
-    let (entry_uri, entry_port, pipeline) = load_entry_addr(&args.config)?;
+    let cfg = load_config(&args.config)?;
 
-    // Binary if requested on the CLI or in the config. EOS stays JSON regardless.
-    let wire_format = if args.binary || yaml_source_binary(&args.config) {
+    // Binary if requested on the CLI or in the config. EOS uses the same
+    // independent transport-control frame regardless.
+    let wire_format = if args.binary || cfg.source_binary {
         WireFormat::Binary
     } else {
         WireFormat::Json
     };
 
-    let addr = match (&args.entry, &args.external_entry) {
-        (Some(e), _) => e.clone(),
-        (_, Some(e)) => e.clone(),
-        _ => match args.force_entry_scheme.as_deref() {
-            Some("tcp") if entry_port > 0 => format!("tcp://127.0.0.1:{entry_port}"),
-            _ => entry_uri,
-        },
-    };
+    let addr = args.entry.clone().unwrap_or(cfg.entry_uri);
+    let pipeline = cfg.stage_names;
 
     info!(log, "configuration",
           config = args.config,
@@ -498,6 +712,12 @@ fn main() -> Result<()> {
     let mut sensors  = (0..args.sensors).map(Sensor::new).collect::<Vec<_>>();
     let n_sensors    = sensors.len();
     let duration     = Duration::from_secs(args.duration);
+    if let Some(ref p) = payloads {
+        info!(log, "loaded trace payloads", count = p.len());
+    }
+    if !trace_rates.is_empty() {
+        info!(log, "loaded trace rate curve", seconds = trace_rates.len(), peak_eps = args.rate);
+    }
 
     let sent_c    = sent.clone();
     let dropped_c = dropped.clone();
@@ -523,6 +743,16 @@ fn main() -> Result<()> {
     let args_key_field    = args.key_field.clone();
 
     let producer = std::thread::spawn(move || {
+        let mut next_event = |si: &mut usize, seq: u64| -> (Vec<u8>, bool) {
+            let idx = *si;
+            *si += 1;
+            if let Some(ref ps) = payloads {
+                ps[idx % ps.len()].encode(seq, args_format, &args_key_field)
+            } else {
+                sensors[idx % n_sensors].reading(seq, args_format, &args_key_field)
+            }
+        };
+
         if args_profile == "tp" {
             // ── Throughput-max mode ───────────────────────────────────────────
             // Push events as fast as the socket accepts them; no token bucket,
@@ -542,33 +772,37 @@ fn main() -> Result<()> {
             let mut anom_n = 0u64;
 
             if args_blast {
-                // Pre-serialize a single event once, then resend the same
-                // bytes so the hot loop is nothing but push.send(). This
-                // removes the per-event rng + serde cost that otherwise caps a
-                // single producer thread at ~60-100k ev/s, letting the loadgen
-                // outpace (and therefore actually measure) the transport under
-                // test. bench_ts is frozen at build time, so DO NOT read e2e
-                // latency from a --blast run.
-                let (cached, _) = sensors[0].reading(0, args_format, &args_key_field);
+                let (cached, _) = next_event(&mut si, 0);
                 info!(log_prod, "tp blast mode (cached event, latency invalid)",
                       bytes = cached.len(),
                       count = tp_count);
                 while running_c.load(Ordering::Relaxed) && sent_n < tp_count {
                     match push.send(&cached as &[u8], 0) {
-                        Ok(_)  => sent_n += 1,
-                        Err(_) => { dropped_c.fetch_add(1, Ordering::Relaxed); }
+                        Ok(_) => {
+                            sent_n += 1;
+                            if sent_n & 4095 == 0 {
+                                sent_c.store(sent_n, Ordering::Relaxed);
+                            }
+                        }
+                        Err(_) => {
+                            dropped_c.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
             } else {
                 while running_c.load(Ordering::Relaxed) && sent_n < tp_count {
-                    let sensor = &mut sensors[si % n_sensors];
-                    si += 1;
-                    let (bytes, is_anom) = sensor.reading(seq, args_format, &args_key_field);
+                    let (bytes, is_anom) = next_event(&mut si, seq);
                     seq += 1;
                     match push.send(&bytes as &[u8], 0) {
-                        Ok(_)  => {
+                        Ok(_) => {
                             sent_n += 1;
-                            if is_anom { anom_n += 1; }
+                            if is_anom {
+                                anom_n += 1;
+                            }
+                            if sent_n & 4095 == 0 {
+                                sent_c.store(sent_n, Ordering::Relaxed);
+                                anom_c.store(anom_n, Ordering::Relaxed);
+                            }
                         }
                         Err(_) => {
                             dropped_c.fetch_add(1, Ordering::Relaxed);
@@ -576,8 +810,8 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            sent_c.fetch_add(sent_n, Ordering::Relaxed);
-            anom_c.fetch_add(anom_n, Ordering::Relaxed);
+            sent_c.store(sent_n, Ordering::Relaxed);
+            anom_c.store(anom_n, Ordering::Relaxed);
 
             // ── EOS marker ────────────────────────────────────────────────────
             // Sent with a blocking send so we don't lose the marker under HWM
@@ -623,18 +857,26 @@ fn main() -> Result<()> {
                 let burst_end = (sent_n + burst_size).min(tp_count);
                 while sent_n < burst_end {
                     if !running_c.load(Ordering::Relaxed) { break 'pulses; }
-                    let sensor = &mut sensors[si % n_sensors];
-                    si += 1;
-                    let (bytes, is_anom) = sensor.reading(seq, args_format, &args_key_field);
+                    let (bytes, is_anom) = next_event(&mut si, seq);
                     seq += 1;
                     match push.send(&bytes as &[u8], 0) {
-                        Ok(_)  => {
+                        Ok(_) => {
                             sent_n += 1;
-                            if is_anom { anom_n += 1; }
+                            if is_anom {
+                                anom_n += 1;
+                            }
+                            if sent_n & 4095 == 0 {
+                                sent_c.store(sent_n, Ordering::Relaxed);
+                                anom_c.store(anom_n, Ordering::Relaxed);
+                            }
                         }
-                        Err(_) => { dropped_c.fetch_add(1, Ordering::Relaxed); }
+                        Err(_) => {
+                            dropped_c.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                 }
+                sent_c.store(sent_n, Ordering::Relaxed);
+                anom_c.store(anom_n, Ordering::Relaxed);
                 burst_n += 1;
                 info!(log_prod, "pulse burst complete", burst = burst_n, sent = sent_n);
                 if sent_n < tp_count {
@@ -646,8 +888,8 @@ fn main() -> Result<()> {
                     }
                 }
             }
-            sent_c.fetch_add(sent_n, Ordering::Relaxed);
-            anom_c.fetch_add(anom_n, Ordering::Relaxed);
+            sent_c.store(sent_n, Ordering::Relaxed);
+            anom_c.store(anom_n, Ordering::Relaxed);
 
             // EOS marker with the exact count, blocking send (same as tp).
             let eos = eos_payload(sent_n, tp_count);
@@ -677,6 +919,7 @@ fn main() -> Result<()> {
             burst_base_rate: args_burst_base,
             burst_interval: args_burst_int, burst_duration: args_burst_dur,
             wave_min: args_wave_min, wave_period: args_wave_period,
+            trace_rates,
         };
 
         while running_c.load(Ordering::Relaxed) && start.elapsed() < duration {
@@ -698,14 +941,18 @@ fn main() -> Result<()> {
             let mut sent_n = 0u64;
             let mut anom_n = 0u64;
             for _ in 0..n_emit {
-                let sensor = &mut sensors[si % n_sensors];
-                si += 1;
-                let (bytes, is_anom) = sensor.reading(seq, args_format, &args_key_field);
+                let (bytes, is_anom) = next_event(&mut si, seq);
                 seq += 1;
-                if is_anom { anom_n += 1; }
                 match push.send(&bytes as &[u8], zmq::DONTWAIT) {
-                    Ok(_)  => { sent_n += 1; }
-                    Err(_) => { dropped_c.fetch_add(1, Ordering::Relaxed); }
+                    Ok(_) => {
+                        sent_n += 1;
+                        if is_anom {
+                            anom_n += 1;
+                        }
+                    }
+                    Err(_) => {
+                        dropped_c.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             }
             sent_c.fetch_add(sent_n, Ordering::Relaxed);
@@ -713,9 +960,23 @@ fn main() -> Result<()> {
 
             std::thread::sleep(TICK);
         }
+
+        // Duration-bounded profiles have no predeclared exact event count, so
+        // their completion watermark is the number of sends that actually
+        // succeeded. The EOS is a blocking send on the same PUSH socket: ZMQ
+        // ordering then proves that every admitted event precedes completion.
+        // Previously only `tp` and `pulse` emitted EOS, while CLI orchestration
+        // waited for one after every clean source exit; steady/ramp/burst/wave
+        // consequently timed out and were correctly classified as cancelled.
+        let sent_n = sent_c.load(Ordering::Relaxed);
+        let eos = eos_payload(sent_n, sent_n);
+        match push.send(&eos as &[u8], 0) {
+            Ok(_) => info!(log_prod, "EOS sent", loadgen_sent = sent_n, expected = sent_n),
+            Err(e) => error!(log_prod, "EOS send failed", err = e),
+        }
         running_c.store(false, Ordering::Relaxed);
         info!(log_prod, "producer finished",
-              sent = sent_c.load(Ordering::Relaxed),
+              sent = sent_n,
               dropped = dropped_c.load(Ordering::Relaxed),
               anomalies = anom_c.load(Ordering::Relaxed));
     });

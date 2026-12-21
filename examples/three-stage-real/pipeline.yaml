@@ -1,0 +1,125 @@
+# three-stage-real — a three-stage pipeline with a real stateless workload.
+#
+# validate -> score -> fingerprint. Each stage is a pure fn(In) -> Out with no
+# state carried between events, so replicas are interchangeable and can be
+# spawned or drained at any point. Each leans on a different resource (strings
+# and branches, floating point, block hashing) so that a change in *runtime*
+# overhead is visible against three different backdrops rather than one.
+#
+# Replica policy: min 0, max 3 everywhere. Starting from zero means every run
+# exercises the cold-start path (`autoscaler.rs`, the `current == 0 && qd > 0`
+# branch) and then scales up under the source's backlog.
+
+package: epico:real@1.0.0
+
+variables:
+  min_replicas: &min_replicas 0
+  max_replicas: &max_replicas 3
+
+nodes:
+  - name: local
+    host: 127.0.0.1
+    force_tcp: false
+
+types:
+  # What the source emits.
+  raw:
+    sensor_id:   string
+    sensor_type: string
+    location:    string
+    unit:        string?
+    value:       f64
+
+  # validate -> score: canonicalized, unit-normalized, rule-scored.
+  clean:
+    key:         string
+    sensor_type: string
+    zone:        u64
+    value:       f64
+    reject:      u64
+    family:      string
+    id_distance: u64
+    valid:       bool
+
+  # score -> fingerprint: calibrated and risk-scored.
+  scored:
+    key:         string
+    value:       f64
+    calibrated:  f64
+    score:       f64
+    nearest_km:  f64
+    valid:       bool
+
+  # Terminal record.
+  sealed:
+    key:      string
+    score:    f64
+    digest:   string
+    severity: string
+
+source:
+  placement: local
+  src: ./stages/source.rs
+
+sink:
+  placement: local
+  src: ./stages/sink.rs
+
+stages:
+  - name: validate
+    placement: local
+    in:  raw
+    out: clean
+    src: ./stages/validate.rs
+    scaling:
+      min: *min_replicas
+      max: *max_replicas
+      queue_up: 50
+      cooldown_up_s: 0.1
+      cooldown_down_s: 30
+
+  - name: score
+    placement: local
+    in:  clean
+    out: scored
+    src: ./stages/score.rs
+    scaling:
+      min: *min_replicas
+      max: *max_replicas
+      queue_up: 50
+      cooldown_up_s: 0.1
+      cooldown_down_s: 30
+
+  - name: fingerprint
+    placement: local
+    in:  scored
+    out: sealed
+    src: ./stages/fingerprint.rs
+    # Iterated SHA-256. Cached in the local cargo registry, so this builds
+    # offline.
+    deps:
+      sha2: "0.10"
+    scaling:
+      min: *min_replicas
+      max: *max_replicas
+      queue_up: 50
+      cooldown_up_s: 0.1
+      cooldown_down_s: 30
+
+edges:
+  - validate -> score
+  - score -> fingerprint
+
+deploy:
+  host: localhost
+  this_host: local
+  # In-process SPSC mesh for the stage-to-stage edges: no dispatcher sockets on
+  # the interior hops, so the CPU that the autoscaler/epoch/timing threads take
+  # is a visible share of the total rather than being buried under ZMQ I/O.
+  edge_impl: spsc
+  # Binary ingest — the source emits the binary envelope, skipping per-event
+  # serde on the ingress hop.
+  source_format: binary
+  # Denser than the 1000 ms default: the runs are short, and agent CPU% is the
+  # headline metric for the improvements this example measures.
+  resource_sample_interval_ms: 250

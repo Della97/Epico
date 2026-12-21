@@ -3,38 +3,123 @@
 //! that gives useful error messages.
 
 use anyhow::{bail, Context, Result};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+#[derive(Clone, Copy)]
+enum ArtifactExpectation<'a> {
+    Executable { target_name: &'a str },
+    WasmCdylibs,
+}
+
+fn artifact_from_message(
+    message: &serde_json::Value,
+    expectation: ArtifactExpectation<'_>,
+) -> Option<PathBuf> {
+    if message.get("reason")?.as_str()? != "compiler-artifact" {
+        return None;
+    }
+    let target = message.get("target")?;
+    let name = target.get("name")?.as_str()?;
+    let kinds = target.get("kind")?.as_array()?;
+    match expectation {
+        ArtifactExpectation::Executable { target_name }
+            if name == target_name && kinds.iter().any(|kind| kind.as_str() == Some("bin")) =>
+        {
+            message.get("executable")?.as_str().map(PathBuf::from)
+        }
+        ArtifactExpectation::WasmCdylibs
+            if kinds.iter().any(|kind| kind.as_str() == Some("cdylib")) =>
+        {
+            message
+                .get("filenames")?
+                .as_array()?
+                .iter()
+                .filter_map(|filename| filename.as_str())
+                .find(|filename| filename.ends_with(".wasm"))
+                .map(PathBuf::from)
+        }
+        _ => None,
+    }
+}
+
+/// Execute Cargo with its stable JSON message stream, forwarding rendered
+/// compiler diagnostics while retaining only the authoritative artifact paths.
+fn run_cargo_for_artifacts(
+    mut command: Command,
+    expectation: ArtifactExpectation<'_>,
+    failure_context: &str,
+) -> Result<Vec<PathBuf>> {
+    command
+        .arg("--message-format=json-render-diagnostics")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    let mut child = command
+        .spawn()
+        .context("failed to invoke `cargo` — is it installed and on PATH?")?;
+    let stdout = child.stdout.take().context("Cargo stdout pipe was unavailable")?;
+    let mut artifacts = Vec::new();
+    for line in BufReader::new(stdout).lines() {
+        let line = line.context("reading Cargo JSON output")?;
+        match serde_json::from_str::<serde_json::Value>(&line) {
+            Ok(message) => {
+                if let Some(rendered) = message
+                    .get("message")
+                    .and_then(|value| value.get("rendered"))
+                    .and_then(|value| value.as_str())
+                {
+                    eprint!("{rendered}");
+                }
+                if let Some(path) = artifact_from_message(&message, expectation) {
+                    if !artifacts.contains(&path) {
+                        artifacts.push(path);
+                    }
+                }
+            }
+            Err(_) => println!("{line}"),
+        }
+    }
+    let status = child.wait().context("waiting for Cargo")?;
+    if !status.success() {
+        bail!("{failure_context} (exit code {:?})", status.code());
+    }
+
+    match expectation {
+        ArtifactExpectation::Executable { target_name } => match artifacts.len() {
+            1 => Ok(artifacts),
+            0 => bail!("Cargo succeeded but produced no executable for target {target_name:?}"),
+            n => bail!("Cargo produced {n} executables for target {target_name:?}; expected 1"),
+        },
+        ArtifactExpectation::WasmCdylibs => {
+            if artifacts.is_empty() {
+                bail!("Cargo succeeded but produced no wasm32-wasip2 cdylib artifacts");
+            }
+            Ok(artifacts)
+        }
+    }
+}
 
 /// Run `cargo build --release --target wasm32-wasip2` against the
 /// generated workspace manifest. Returns Ok(()) on success; returns
 /// an error with cargo's stderr attached on failure.
-pub fn build_stages(workspace_manifest: &Path) -> Result<()> {
+pub fn build_stages(workspace_manifest: &Path) -> Result<Vec<PathBuf>> {
     println!("==> Building stage components (target: wasm32-wasip2)");
     println!("    manifest: {}", workspace_manifest.display());
 
-    let status = Command::new("cargo")
+    let mut command = Command::new("cargo");
+    command
         .arg("build")
         .arg("--release")
         .arg("--target")
         .arg("wasm32-wasip2")
         .arg("--manifest-path")
-        .arg(workspace_manifest)
-        .status()
-        .context("failed to invoke `cargo` — is it installed and on PATH?")?;
-
-    if !status.success() {
-        bail!(
-            "cargo build failed (exit code {:?}). \
-             Inspect the output above for the specific error. \
-             Common causes: missing wasm32-wasip2 target \
-             (`rustup target add wasm32-wasip2`), \
-             wit-bindgen version mismatch, or a syntax error in a stage .rs file.",
-            status.code()
-        );
-    }
-
-    Ok(())
+        .arg(workspace_manifest);
+    run_cargo_for_artifacts(
+        command,
+        ArtifactExpectation::WasmCdylibs,
+        "cargo stage build failed; common causes include a missing wasm32-wasip2 target, a wit-bindgen mismatch, or invalid stage source",
+    )
 }
 
 /// Build the generated per-pipeline agent crate for the host target and return
@@ -45,56 +130,52 @@ pub fn build_agent(agent_manifest: &Path) -> Result<PathBuf> {
     println!("==> Building per-pipeline agent (native source/sink, host target)");
     println!("    manifest: {}", agent_manifest.display());
 
-    let status = Command::new("cargo")
+    let mut command = Command::new("cargo");
+    command
         .arg("build")
         .arg("--release")
         .arg("--manifest-path")
-        .arg(agent_manifest)
-        .status()
-        .context("failed to invoke `cargo` — is it installed and on PATH?")?;
-
-    if !status.success() {
-        bail!(
-            "agent build failed (exit code {:?}). Inspect the output above. \
-             Common causes: a source.rs/sink.rs that doesn't implement \
-             epico_master::EventSource / EventSink, or a missing dependency.",
-            status.code()
-        );
-    }
-
-    let bin = agent_manifest
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("target")
-        .join("release")
-        .join("epico-agent");
+        .arg(agent_manifest);
+    let mut artifacts = run_cargo_for_artifacts(
+        command,
+        ArtifactExpectation::Executable { target_name: "epico-agent" },
+        "agent build failed; check the generated source/sink implementations and dependencies",
+    )?;
+    let bin = artifacts.pop().expect("artifact parser enforces one executable");
     if !bin.exists() {
-        bail!("agent built but binary not found at {}", bin.display());
+        bail!("Cargo reported an agent binary that does not exist at {}", bin.display());
     }
     Ok(bin)
 }
 /// At runtime the agent prefers the .cwasm if present and skips Cranelift
 /// entirely (Component::deserialize_file instead of Component::from_file).
 ///
-/// Uses Engine::precompile_component from the same wasmtime crate version
-/// that the agent links against, guaranteeing the artifact is always
-/// compatible — no external wasmtime CLI required.
-pub fn aot_compile_stages(wasm_paths: &[(String, PathBuf)]) -> Result<()> {
-    use wasmtime::{Config, Engine};
-
+/// Uses `Engine::precompile_component` with the shared engine-settings
+/// contract. The runtime still validates the source hash, target/CPU profile,
+/// Wasmtime version, and compile-relevant settings before deserialization;
+/// matching a library version alone is not a compatibility guarantee.
+pub fn aot_compile_stages(
+    wasm_paths: &[(String, PathBuf)],
+    settings: &epico_engine::EngineSettings,
+) -> Result<()> {
     println!("==> AOT precompiling stages (.wasm → .cwasm)");
-    println!("    wasmtime: 26.0.1 (in-process, version-matched to agent)");
+    println!("    wasmtime: {}", epico_engine::WASMTIME_VERSION);
+    println!("    engine fingerprint profile: {}", if settings.cold_start_opt {
+        "cold-start-opt"
+    } else {
+        "baseline"
+    });
 
-    let mut config = Config::new();
-    config.wasm_component_model(true);
-    let engine = Engine::new(&config)
-        .context("failed to create wasmtime Engine for AOT compilation")?;
+    let engine = settings.build_engine()
+        .context("failed to create shared Wasmtime engine for AOT compilation")?;
 
     let mut compiled = 0;
     for (stage_name, wasm_path) in wasm_paths {
         if !wasm_path.exists() {
-            println!("    [{}] SKIP — wasm not found at {}", stage_name, wasm_path.display());
-            continue;
+            bail!(
+                "explicit AOT requested but wasm for stage `{stage_name}` is missing at {}",
+                wasm_path.display()
+            );
         }
         let cwasm_path = wasm_path.with_extension("cwasm");
         println!(
@@ -109,8 +190,18 @@ pub fn aot_compile_stages(wasm_paths: &[(String, PathBuf)]) -> Result<()> {
         let cwasm_bytes = engine
             .precompile_component(&wasm_bytes)
             .with_context(|| format!("AOT compilation failed for {}", wasm_path.display()))?;
-        std::fs::write(&cwasm_path, &cwasm_bytes)
-            .with_context(|| format!("failed to write {}", cwasm_path.display()))?;
+        let write_atomic = |path: &Path, bytes: &[u8]| -> Result<()> {
+            let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+            std::fs::write(&tmp, bytes)
+                .with_context(|| format!("failed to write {}", tmp.display()))?;
+            std::fs::rename(&tmp, path)
+                .with_context(|| format!("failed to publish {}", path.display()))?;
+            Ok(())
+        };
+        write_atomic(&cwasm_path, &cwasm_bytes)?;
+        let metadata = epico_engine::ArtifactMetadata::new(settings.clone(), &wasm_bytes);
+        let metadata_path = epico_engine::metadata_path(&cwasm_path);
+        write_atomic(&metadata_path, &serde_json::to_vec_pretty(&metadata)?)?;
 
         compiled += 1;
     }
@@ -131,6 +222,11 @@ pub fn remove_aot_artifacts(wasm_paths: &[(String, PathBuf)]) -> Result<()> {
                 .with_context(|| format!("removing {:?}", cwasm))?;
             removed += 1;
         }
+        let metadata = epico_engine::metadata_path(&cwasm);
+        if metadata.exists() {
+            std::fs::remove_file(&metadata)
+                .with_context(|| format!("removing {:?}", metadata))?;
+        }
     }
     if removed > 0 {
         println!("==> Removed {} stale .cwasm artifact(s)", removed);
@@ -141,7 +237,50 @@ pub fn remove_aot_artifacts(wasm_paths: &[(String, PathBuf)]) -> Result<()> {
 /// Build the runtime binaries (agent + dispatcher) from the workspace
 /// root. Used by `epico bootstrap` and by `epico run` when the
 /// binaries are missing.
-pub fn bootstrap_runtime(workspace_root: &Path, cold_start_opt: bool) -> Result<()> {
+pub struct RuntimeBinaries {
+    pub master: PathBuf,
+    pub dispatcher: PathBuf,
+}
+
+fn build_runtime_binary(
+    workspace_root: &Path,
+    package: &str,
+    target_name: &str,
+    no_default_features: bool,
+) -> Result<PathBuf> {
+    let manifest = workspace_root.join("Cargo.toml");
+    let mut command = Command::new("cargo");
+    command
+        .arg("build")
+        .arg("--release")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .arg("-p")
+        .arg(package);
+    if no_default_features {
+        command.arg("--no-default-features");
+    }
+    let mut artifacts = run_cargo_for_artifacts(
+        command,
+        ArtifactExpectation::Executable { target_name },
+        &format!("cargo build failed for runtime package `{package}`"),
+    )?;
+    let binary = artifacts.pop().expect("artifact parser enforces one executable");
+    if !binary.is_file() {
+        bail!("Cargo reported a runtime binary that does not exist at {}", binary.display());
+    }
+    Ok(binary)
+}
+
+pub fn build_dispatcher(workspace_root: &Path) -> Result<PathBuf> {
+    build_runtime_binary(workspace_root, "dispatcher", "dispatcher", false)
+}
+
+pub fn build_loadgen(workspace_root: &Path) -> Result<PathBuf> {
+    build_runtime_binary(workspace_root, "epico-loadgen", "epico-loadgen", false)
+}
+
+pub fn bootstrap_runtime(workspace_root: &Path, cold_start_opt: bool) -> Result<RuntimeBinaries> {
     println!("==> Building runtime (agent + dispatcher)");
     println!("    workspace: {}", workspace_root.display());
     if cold_start_opt {
@@ -159,16 +298,6 @@ pub fn bootstrap_runtime(workspace_root: &Path, cold_start_opt: bool) -> Result<
         );
     }
 
-    let mut cmd = Command::new("cargo");
-    cmd.arg("build")
-        .arg("--release")
-        .arg("--manifest-path")
-        .arg(&manifest)
-        .arg("-p")
-        .arg("master")
-        .arg("-p")
-        .arg("dispatcher");
-
     // `master` enables cold-start-opt by DEFAULT, so the flag to pass is the
     // opt-out. `dispatcher` declares no features, so turning defaults off for
     // the whole selection affects only `master`.
@@ -178,54 +307,14 @@ pub fn bootstrap_runtime(workspace_root: &Path, cold_start_opt: bool) -> Result<
     // manifest carries the same choice (see codegen's `scaffold_agent_crate`).
     // Both are built the same way so a stray `master` binary can never disagree
     // with the agent about what was measured.
-    if !cold_start_opt {
-        cmd.arg("--no-default-features");
-    }
-
-    let status = cmd
-        .status()
-        .context("failed to invoke `cargo` — is it installed and on PATH?")?;
-
-    if !status.success() {
-        bail!(
-            "cargo build failed (exit code {:?}). \
-             Inspect the output above for the specific error.",
-            status.code()
-        );
-    }
-
-    Ok(())
-}
-
-pub fn run_pipeline(
-    agent_path:      &Path,
-    runtime_yaml:    &Path,
-    dispatcher_path: Option<&Path>,
-    log_dir:         &Path,
-) -> Result<()> {
-    println!("==> Starting pipeline");
-    println!("    agent:      {}", agent_path.display());
-    println!("    runtime:    {}", runtime_yaml.display());
-    println!("    log_dir:    {}", log_dir.display());
-    if let Some(dp) = dispatcher_path {
-        println!("    dispatcher: {}", dp.display());
-    }
-
-    let mut cmd = Command::new(agent_path);
-    cmd.arg(runtime_yaml);
-    cmd.arg("--log-dir").arg(log_dir);
-    if let Some(dp) = dispatcher_path {
-        cmd.arg("--dispatcher-bin").arg(dp);
-    }
-
-    let status = cmd
-        .status()
-        .with_context(|| format!("failed to invoke agent at {:?}", agent_path))?;
-
-    if !status.success() {
-        bail!("agent exited with status {:?}", status.code());
-    }
-    Ok(())
+    let master = build_runtime_binary(
+        workspace_root,
+        "master",
+        "master",
+        !cold_start_opt,
+    )?;
+    let dispatcher = build_dispatcher(workspace_root)?;
+    Ok(RuntimeBinaries { master, dispatcher })
 }
 
 pub fn spawn_agent(
@@ -234,6 +323,7 @@ pub fn spawn_agent(
     dispatcher_path: Option<&Path>,
     log_dir:         &Path,
     ready_file:      &Path,
+    log_output:      Option<&std::fs::File>,
 ) -> Result<std::process::Child> {
     let mut cmd = Command::new(agent_path);
     cmd.arg(runtime_yaml);
@@ -241,6 +331,18 @@ pub fn spawn_agent(
     cmd.arg("--ready-file").arg(ready_file);
     if let Some(dp) = dispatcher_path {
         cmd.arg("--dispatcher-bin").arg(dp);
+    }
+    if let Some(file) = log_output {
+        cmd.stdout(Stdio::from(file.try_clone().context("cloning run.log for agent stdout")?));
+        cmd.stderr(Stdio::from(file.try_clone().context("cloning run.log for agent stderr")?));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // The agent leads a run-scoped process group. Dispatchers inherit it,
+        // and the orchestrated source explicitly joins it, so cancellation can
+        // target this run and its descendants without touching unrelated jobs.
+        cmd.process_group(0);
     }
     cmd.spawn()
         .with_context(|| format!("failed to spawn agent at {:?}", agent_path))

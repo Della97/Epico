@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 mod build;
 mod codegen;
+mod compose;
 mod config;
+mod ctl;
 
 #[derive(Parser)]
 #[command(name = "epico")]
@@ -79,6 +81,10 @@ enum Commands {
         /// so alongside any number produced this way.
         #[arg(long)]
         no_cold_start_opt: bool,
+        /// Stream raw agent/source logs to the terminal instead of switching to
+        /// the live dashboard (auto-disabled when stdout/stdin is not a TTY).
+        #[arg(long)]
+        raw_logs: bool,
     },
     /// Generate stage crates + validate components.
     Validate {
@@ -108,6 +114,16 @@ enum Commands {
         #[arg(long, hide = true)]
         cold_start_opt: bool,
     },
+    /// Talk to a running pipeline's control socket (one JSON line per call).
+    /// With no subcommand: a live screen of the pipeline and the fuse agent.
+    Ctl {
+        /// Run directory holding control.sock. Defaults to $EPICO_RUN_DIR,
+        /// then the newest logs/run_* under the current directory.
+        #[arg(long, global = true)]
+        run_dir: Option<PathBuf>,
+        #[command(subcommand)]
+        cmd: Option<ctl::CtlCmd>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -115,9 +131,9 @@ fn main() -> Result<()> {
     match cli.command {
         Commands::Build { config, project_root, aot, jit, no_cold_start_opt } =>
             cmd_build(&config, project_root.as_deref(), aot, jit, !no_cold_start_opt),
-        Commands::Run { config, project_root, log_dir, aot, jit, no_build, no_cold_start_opt } =>
+        Commands::Run { config, project_root, log_dir, aot, jit, no_build, no_cold_start_opt, raw_logs } =>
             cmd_run(&config, project_root.as_deref(), &log_dir, aot, jit, no_build,
-                    !no_cold_start_opt),
+                    !no_cold_start_opt, raw_logs),
         Commands::Validate { config, project_root } =>
             cmd_validate(&config, project_root.as_deref()),
         Commands::Clean { config, project_root } =>
@@ -130,6 +146,7 @@ fn main() -> Result<()> {
             }
             cmd_bootstrap(project_root.as_deref(), !no_cold_start_opt)
         }
+        Commands::Ctl { run_dir, cmd } => std::process::exit(ctl::run(run_dir, cmd)),
     }
 }
 
@@ -142,13 +159,17 @@ fn cmd_build(config_path: &Path, project_root: Option<&Path>, aot: bool, jit: bo
     let (spec, root) = load_and_resolve(config_path, project_root)?;
     let output_dir = root.join("target").join("epico");
 
-    let out = codegen::generate(&spec, &root, &output_dir, compile_mode, cold_start_opt)?;
+    let mut out = codegen::generate(&spec, &root, &output_dir, compile_mode, cold_start_opt)?;
 
     if out.needs_build {
-        build::build_stages(&out.workspace_manifest)?;
+        let artifacts = build::build_stages(&out.workspace_manifest)?;
+        codegen::apply_compiled_stage_artifacts(&mut out, &spec, &artifacts, compile_mode)?;
     } else {
         println!("==> No Rust stages to build (all stages use prebuilt wasm).");
     }
+
+    print_component_validation(validate_generated_components(&out, &spec)?);
+    print_component_validation(compose::compose_fused_stages(&out.fused, &out.wasm_by_stage)?);
 
     if let Some(manifest) = &out.agent_manifest {
         build::build_agent(manifest)?;
@@ -158,14 +179,17 @@ fn cmd_build(config_path: &Path, project_root: Option<&Path>, aot: bool, jit: bo
     // JIT: remove any stale .cwasm so the agent defers compilation to cold-start.
     // Neither flag: also remove stale .cwasm (legacy startup-JIT behaviour).
     if aot {
-        build::aot_compile_stages(&out.wasm_by_stage)?;
+        build::aot_compile_stages(
+            &out.runtime_components(),
+            &engine_settings_for(&spec, cold_start_opt),
+        )?;
     } else {
-        build::remove_aot_artifacts(&out.wasm_by_stage)?;
+        build::remove_aot_artifacts(&out.runtime_components())?;
     }
 
     println!("==> runtime.yaml written to {}", out.runtime_yaml.display());
     println!("==> wasm outputs:");
-    for (name, path) in &out.wasm_by_stage {
+    for (name, path) in &out.runtime_components() {
         let exists = path.exists();
         let cwasm  = path.with_extension("cwasm");
         let cwasm_exists = cwasm.exists();
@@ -179,28 +203,77 @@ fn cmd_build(config_path: &Path, project_root: Option<&Path>, aot: bool, jit: bo
     Ok(())
 }
 
+fn validate_generated_components(
+    output: &codegen::CodegenOutput,
+    spec: &config::PipelineSpec,
+) -> Result<Vec<String>> {
+    let missing = output
+        .wasm_by_stage
+        .iter()
+        .filter(|(_, path)| !path.is_file())
+        .map(|(stage, path)| format!("{stage} ({})", path.display()))
+        .collect::<Vec<_>>();
+    if !missing.is_empty() {
+        bail!("component validation cannot run; missing wasm: {}", missing.join(", "));
+    }
+    let stages = output
+        .wasm_by_stage
+        .iter()
+        .map(|(name, path)| (name.clone(), path.display().to_string()))
+        .collect::<Vec<_>>();
+    epico_engine::validator::validate_pipeline_components(&stages, &spec.edges)
+        .context("component/edge preflight failed")
+}
+
+fn print_component_validation(report: Vec<String>) {
+    for line in report {
+        println!("  {line}");
+    }
+}
+
 fn cmd_validate(config_path: &Path, project_root: Option<&Path>) -> Result<()> {
     let (spec, root) = load_and_resolve(config_path, project_root)?;
     let output_dir = root.join("target").join("epico");
-    // Validation only type-checks components; the agent it scaffolds is never
-    // launched, so the cold-start feature choice is irrelevant here.
-    let out = codegen::generate(&spec, &root, &output_dir, None, true)?;
-
-    let mut any_missing = false;
-    for (name, path) in &out.wasm_by_stage {
-        if !path.exists() {
-            println!(
-                "  [{}] MISSING wasm at {} (run `epico build` first)",
-                name,
-                path.display()
-            );
-            any_missing = true;
-        }
+    // Validate against existing compiled stage artifacts without overwriting
+    // `target/epico/runtime.yaml` or agent scaffolding.
+    let wasm_by_stage: Vec<(String, PathBuf)> = spec
+        .stages
+        .iter()
+        .map(|s| {
+            let path = match &s.source {
+                config::StageSource::PrebuiltWasm(p) => p.clone(),
+                config::StageSource::RustFile(_) => output_dir
+                    .join("target")
+                    .join("wasm32-wasip2")
+                    .join("release")
+                    .join(format!("{}.wasm", codegen::stage_crate_name(&s.name))),
+            };
+            (s.name.clone(), path)
+        })
+        .collect();
+    let missing: Vec<String> = wasm_by_stage
+        .iter()
+        .filter(|(_, p)| !p.is_file())
+        .map(|(n, p)| format!("{n} ({})", p.display()))
+        .collect();
+    if !missing.is_empty() {
+        bail!(
+            "component validation requires compiled wasm (run `epico build` first); missing: {}",
+            missing.join(", ")
+        );
     }
-    if any_missing {
-        bail!("one or more stages have no built component yet");
-    }
-    println!("==> Pipeline YAML parses, all {} stages have .wasm on disk.", spec.stages.len());
+    let stages: Vec<(String, String)> = wasm_by_stage
+        .iter()
+        .map(|(n, p)| (n.clone(), p.display().to_string()))
+        .collect();
+    print_component_validation(
+        epico_engine::validator::validate_pipeline_components(&stages, &spec.edges)
+            .context("component/edge preflight failed")?,
+    );
+    println!(
+        "==> Pipeline YAML, component signatures, and all {} declared edges are valid.",
+        spec.edges.len()
+    );
     Ok(())
 }
 
@@ -218,29 +291,269 @@ fn cmd_validate(config_path: &Path, project_root: Option<&Path>) -> Result<()> {
 /// what the agent actually consumed, and the difference between them is where
 /// a generation bug would hide.
 ///
-/// Best-effort by design. A run that cannot copy its config is still a valid
-/// run, so this warns and continues rather than failing the launch.
-fn archive_config(config_path: &Path, runtime_yaml: &Path, run_dir: &Path) {
+/// Archiving is part of run finalization: if these authoritative inputs cannot
+/// be preserved, the CLI refuses to launch a run whose results would be
+/// impossible to reproduce. Files are created exclusively even though the run
+/// directory is already reserved, providing a second no-overwrite boundary.
+fn write_exclusive(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("creating archived run input {}", path.display()))?;
+    file.write_all(bytes)
+        .with_context(|| format!("writing archived run input {}", path.display()))?;
+    file.flush()
+        .with_context(|| format!("flushing archived run input {}", path.display()))
+}
+
+fn archive_config(config_path: &Path, runtime_yaml: &Path, run_dir: &Path) -> Result<()> {
     let source = config_path.canonicalize().unwrap_or_else(|_| config_path.to_path_buf());
-    match std::fs::read_to_string(config_path) {
-        Ok(text) => {
-            // A header line naming the original, so the archived copy is
-            // self-identifying even once it has been moved or emailed.
-            let stamped = format!("# source: {}\n{}", source.display(), text);
-            if let Err(e) = std::fs::write(run_dir.join("config.yaml"), stamped) {
-                eprintln!("    (warning: could not archive {}: {e})", source.display());
+    let text = std::fs::read_to_string(config_path)
+        .with_context(|| format!("reading source config {} for archival", source.display()))?;
+    let stamped = format!("# source: {}\n{}", source.display(), text);
+    write_exclusive(&run_dir.join("config.yaml"), stamped.as_bytes())?;
+
+    let runtime = std::fs::read(runtime_yaml)
+        .with_context(|| format!("reading generated runtime config {}", runtime_yaml.display()))?;
+    write_exclusive(&run_dir.join("runtime.yaml"), &runtime)?;
+    Ok(())
+}
+
+fn provenance_for_files(
+    files: &[(&str, Option<&str>, &Path)],
+) -> Result<Vec<serde_json::Value>> {
+    let mut entries = Vec::with_capacity(files.len());
+    for (kind, stage, path) in files {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("reading provenance input {}", path.display()))?;
+        let aot_fingerprint = if *kind == "cwasm" {
+            let metadata_path = epico_engine::metadata_path(path);
+            if metadata_path.exists() {
+                let metadata: epico_engine::ArtifactMetadata = serde_json::from_slice(
+                    &std::fs::read(&metadata_path).with_context(|| {
+                        format!("reading AOT metadata {}", metadata_path.display())
+                    })?,
+                )
+                .with_context(|| format!("parsing AOT metadata {}", metadata_path.display()))?;
+                Some(metadata.fingerprint)
+            } else {
+                None
             }
-        }
-        Err(e) => eprintln!("    (warning: could not read {} to archive it: {e})",
-                            source.display()),
+        } else {
+            None
+        };
+        entries.push(serde_json::json!({
+            "kind": kind,
+            "stage": stage,
+            "path": path,
+            "bytes": bytes.len(),
+            "sha256": epico_engine::sha256_hex(&bytes),
+            "aot_fingerprint": aot_fingerprint,
+        }));
     }
-    if let Err(e) = std::fs::copy(runtime_yaml, run_dir.join("runtime.yaml")) {
-        eprintln!("    (warning: could not archive runtime.yaml: {e})");
+    Ok(entries)
+}
+
+fn capture_command(program: &str, args: &[&str], cwd: &Path) -> serde_json::Value {
+    match std::process::Command::new(program).args(args).current_dir(cwd).output() {
+        Ok(output) => serde_json::json!({
+            "status": output.status.code(),
+            "stdout": String::from_utf8_lossy(&output.stdout).trim(),
+            "stderr": String::from_utf8_lossy(&output.stderr).trim(),
+        }),
+        Err(error) => serde_json::json!({ "error": error.to_string() }),
     }
 }
 
-fn cmd_run(config_path: &Path, project_root: Option<&Path>, log_dir: &Path, aot: bool, jit: bool,
-           no_build: bool, cold_start_opt: bool) -> Result<()> {
+fn collect_provenance_manifests(
+    root: &Path,
+    workspace_manifest: &Path,
+    agent_manifest: Option<&Path>,
+    generated_stage_crates: &[String],
+) -> Result<Vec<(String, PathBuf)>> {
+    let generated_root = workspace_manifest
+        .parent()
+        .context("generated workspace manifest has no parent")?;
+    let mut manifests = vec![
+        ("root-Cargo.toml".to_string(), root.join("Cargo.toml")),
+        ("root-Cargo.lock".to_string(), root.join("Cargo.lock")),
+        ("generated-Cargo.toml".to_string(), workspace_manifest.to_path_buf()),
+        ("generated-Cargo.lock".to_string(), generated_root.join("Cargo.lock")),
+    ];
+    if let Some(agent_manifest) = agent_manifest {
+        let agent_dir = agent_manifest
+            .parent()
+            .context("generated agent manifest has no parent")?;
+        manifests.push(("agent-Cargo.toml".to_string(), agent_manifest.to_path_buf()));
+        manifests.push(("agent-Cargo.lock".to_string(), agent_dir.join("Cargo.lock")));
+    }
+    for crate_name in generated_stage_crates {
+        manifests.push((
+            format!("stage-{crate_name}-Cargo.toml"),
+            generated_root.join("stages").join(crate_name).join("Cargo.toml"),
+        ));
+    }
+    Ok(manifests)
+}
+
+fn archive_provenance(
+    root: &Path,
+    source_config: &Path,
+    output: &codegen::CodegenOutput,
+    spec: &config::PipelineSpec,
+    run_dir: &Path,
+    requested_compile_mode: &str,
+    cold_start_opt: bool,
+    agent_binary: &Path,
+    dispatcher_binary: &Path,
+    source_binary: Option<&Path>,
+) -> Result<()> {
+    let provenance_dir = run_dir.join("provenance");
+    std::fs::create_dir(&provenance_dir)
+        .with_context(|| format!("creating provenance directory {}", provenance_dir.display()))?;
+
+    let generated_stage_crates = spec
+        .stages
+        .iter()
+        .filter_map(|stage| match stage.source {
+            config::StageSource::RustFile(_) => Some(codegen::stage_crate_name(&stage.name)),
+            config::StageSource::PrebuiltWasm(_) => None,
+        })
+        .collect::<Vec<_>>();
+    let manifests = collect_provenance_manifests(
+        root,
+        &output.workspace_manifest,
+        output.agent_manifest.as_deref(),
+        &generated_stage_crates,
+    )?;
+    for (archive_name, path) in &manifests {
+        if path.is_file() {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("reading provenance manifest {}", path.display()))?;
+            write_exclusive(&provenance_dir.join(archive_name), &bytes)?;
+        }
+    }
+
+    let mut owned_files: Vec<(String, Option<String>, PathBuf)> = Vec::new();
+    owned_files.push(("source_config".into(), None, source_config.to_path_buf()));
+    owned_files.push(("runtime_config".into(), None, output.runtime_yaml.clone()));
+    owned_files.push(("agent_binary".into(), None, agent_binary.to_path_buf()));
+    owned_files.push(("dispatcher_binary".into(), None, dispatcher_binary.to_path_buf()));
+    if let Ok(cli_binary) = std::env::current_exe() {
+        owned_files.push(("cli_binary".into(), None, cli_binary));
+    }
+    if let Some(source_binary) = source_binary {
+        owned_files.push(("source_binary".into(), None, source_binary.to_path_buf()));
+    }
+    for stage in &spec.stages {
+        let source = match &stage.source {
+            config::StageSource::RustFile(path) | config::StageSource::PrebuiltWasm(path) => path,
+        };
+        owned_files.push(("stage_source".into(), Some(stage.name.clone()), source.clone()));
+    }
+    if let Some(source) = &spec.source_node {
+        owned_files.push(("native_source".into(), None, source.src.clone()));
+    }
+    if let Some(sink) = &spec.sink_node {
+        owned_files.push(("native_sink".into(), None, sink.src.clone()));
+    }
+    for (stage, wasm) in &output.runtime_components() {
+        owned_files.push(("wasm".into(), Some(stage.clone()), wasm.clone()));
+        let cwasm = wasm.with_extension("cwasm");
+        if cwasm.is_file() {
+            owned_files.push(("cwasm".into(), Some(stage.clone()), cwasm.clone()));
+            let metadata = epico_engine::metadata_path(&cwasm);
+            if metadata.is_file() {
+                owned_files.push(("aot_metadata".into(), Some(stage.clone()), metadata));
+            }
+        }
+    }
+    for (_, path) in &manifests {
+        if path.is_file() {
+            owned_files.push(("manifest_or_lock".into(), None, path.clone()));
+        }
+    }
+    let borrowed_files = owned_files
+        .iter()
+        .map(|(kind, stage, path)| (kind.as_str(), stage.as_deref(), path.as_path()))
+        .collect::<Vec<_>>();
+    let files = provenance_for_files(&borrowed_files)?;
+
+    let override_names = [
+        "EPICO_AUTOSCALER_IDLE_TICK_MS",
+        "EPICO_AUTOSCALER_TICK_MS",
+        "EPICO_DYNAMIC_DISPATCH",
+        "EPICO_EDGE_CAP",
+        "EPICO_EDGE_IMPL",
+        "EPICO_EOS_DRAIN_SECS",
+        "EPICO_EPOCH_TICK_MS",
+        "EPICO_EVENT_BUDGET_MS",
+        "EPICO_FUSE_IMPL",
+        "EPICO_INIT_BUDGET_MS",
+        "EPICO_INPROC_EDGES",
+        "EPICO_INPROC_INGRESS",
+        "EPICO_NATIVE_STAGE",
+        "EPICO_RAW_TELEMETRY_MAX_BYTES",
+        "EPICO_RAW_TELEMETRY_PATH",
+        "EPICO_RAW_TELEMETRY_QUEUE",
+        "EPICO_SOURCE_FORMAT",
+        "EPICO_SOURCE_GEN",
+        "EPICO_SOURCE_SECONDS",
+        "EPICO_SOURCE_THREADS",
+        "EPICO_SPSC_RING_CAP",
+    ];
+    let runtime_overrides = override_names
+        .iter()
+        .filter_map(|name| std::env::var(name).ok().map(|value| ((*name).to_string(), value)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let settings = engine_settings_for(spec, cold_start_opt);
+    let document = serde_json::json!({
+        "schema_version": 1,
+        "requested_compile_mode": requested_compile_mode,
+        "effective_compile_mode": if requested_compile_mode == "startup" {
+            "jit"
+        } else {
+            requested_compile_mode
+        },
+        "aot_fallback_allowed": false,
+        "engine_settings": settings,
+        "effective_pipeline": {
+            "edge_impl": spec.edge_impl,
+            "source_format": spec.source_format,
+            "event_format": spec.event_format,
+            "ingress_mode": spec.ingress_mode,
+            "source_threads": spec.source_threads,
+            "init_budget_ms": spec.init_budget_ms,
+            "event_budget_ms": spec.event_budget_ms,
+            "epoch_tick_ms": spec.epoch_tick_ms,
+        },
+        "runtime_environment_overrides": runtime_overrides,
+        "git": {
+            "revision": capture_command("git", &["rev-parse", "HEAD"], root),
+            "status_porcelain": capture_command("git", &["status", "--porcelain=v1"], root),
+        },
+        "toolchain": {
+            "rustc": capture_command("rustc", &["-vV"], root),
+            "cargo": capture_command("cargo", &["--version", "--verbose"], root),
+        },
+        "files": files,
+    });
+    let serialized = serde_json::to_vec_pretty(&document)?;
+    write_exclusive(&run_dir.join("run-provenance.json"), &serialized)
+}
+
+fn cmd_run(
+    config_path: &Path,
+    project_root: Option<&Path>,
+    log_dir: &Path,
+    aot: bool,
+    jit: bool,
+    no_build: bool,
+    cold_start_opt: bool,
+    raw_logs: bool,
+) -> Result<()> {
     if aot && jit {
         anyhow::bail!("--aot and --jit are mutually exclusive");
     }
@@ -248,11 +561,15 @@ fn cmd_run(config_path: &Path, project_root: Option<&Path>, log_dir: &Path, aot:
     let (spec, root) = load_and_resolve(config_path, project_root)?;
     let output_dir = root.join("target").join("epico");
 
-    let out = codegen::generate(&spec, &root, &output_dir, compile_mode, cold_start_opt)?;
+    let mut out = codegen::generate(&spec, &root, &output_dir, compile_mode, cold_start_opt)?;
 
     if out.needs_build && !no_build {
-        build::build_stages(&out.workspace_manifest)?;
+        let artifacts = build::build_stages(&out.workspace_manifest)?;
+        codegen::apply_compiled_stage_artifacts(&mut out, &spec, &artifacts, compile_mode)?;
     } else if no_build {
+        if out.needs_build {
+            codegen::reuse_compiled_stage_artifacts(&mut out, &spec, compile_mode)?;
+        }
         // Launch-time-only change (e.g. batch_events / credit_window): skip the
         // wasm rebuild and use the .wasm already on disk. Sanity-check it exists
         // so we fail clearly rather than inside the agent.
@@ -271,37 +588,44 @@ fn cmd_run(config_path: &Path, project_root: Option<&Path>, log_dir: &Path, aot:
                   (launch-time config applied)");
     }
 
+    // Composition is cheap and deterministic, so it runs on every launch, even
+    // under --no-build, and AOT below always sees the current composed stages.
+    let composed_report = compose::compose_fused_stages(&out.fused, &out.wasm_by_stage)?;
+
     // Reconcile AOT/JIT artifacts. AOT: precompile .cwasm now.
     // JIT or neither: remove stale .cwasm so agent doesn't accidentally
     // pick up an AOT artifact from a previous run.
     if aot {
-        build::aot_compile_stages(&out.wasm_by_stage)?;
+        build::aot_compile_stages(
+            &out.runtime_components(),
+            &engine_settings_for(&spec, cold_start_opt),
+        )?;
     } else {
-        build::remove_aot_artifacts(&out.wasm_by_stage)?;
+        build::remove_aot_artifacts(&out.runtime_components())?;
     }
 
-    let release_dir = root.join("target").join("release");
-    let agent      = release_dir.join("master");
-    let dispatcher = release_dir.join("dispatcher");
+    // Actual component signatures and every declared edge are checked through
+    // the same validator used by `epico validate` and the runtime. This happens
+    // before dispatcher/agent/source construction, so an incompatible prebuilt
+    // component cannot create child processes or reserve a run directory.
+    print_component_validation(validate_generated_components(&out, &spec)?);
+    print_component_validation(composed_report);
 
-    if !agent.exists() || !dispatcher.exists() {
-        println!(
-            "==> Runtime binaries missing (agent at {} or dispatcher at {}).",
-            agent.display(),
-            dispatcher.display()
-        );
-        println!("    Running bootstrap first (cold-start-opt: {})...",
-                 if cold_start_opt { "on" } else { "off" });
-        build::bootstrap_runtime(&root, cold_start_opt)?;
+    // Resolve the dispatcher from Cargo's compiler-artifact stream. This is a
+    // cheap fresh build when cached and remains correct under CARGO_TARGET_DIR,
+    // Cargo target overrides, paths with spaces, and non-default host triples.
+    let dispatcher = build::build_dispatcher(&root)?;
+    let source_binary = match spec.source.as_ref() {
+        Some(source) if source.kind == "loadgen" => Some(build::build_loadgen(&root)?),
+        _ => None,
+    };
 
-        if !agent.exists() || !dispatcher.exists() {
-            bail!(
-                "bootstrap finished but {} or {} still missing.",
-                agent.display(),
-                dispatcher.display()
-            );
-        }
-    }
+    // Build the generated agent before capturing provenance so its independent
+    // Cargo.lock exists and the archived dependency set is the one executed.
+    let agent = match &out.agent_manifest {
+        Some(manifest) => build::build_agent(manifest)?,
+        None => build::bootstrap_runtime(&root, cold_start_opt)?.master,
+    };
 
     let log_dir_abs = std::env::current_dir()
         .unwrap_or_else(|_| root.clone())
@@ -314,21 +638,23 @@ fn cmd_run(config_path: &Path, project_root: Option<&Path>, log_dir: &Path, aot:
     // exports it. Children inherit the environment, which is what carries it
     // to the dispatchers the agent spawns without threading an argument
     // through the agent.
-    let run_dir = epico_logger::resolve_run_dir(&log_dir_abs);
-    std::fs::create_dir_all(&run_dir)
-        .with_context(|| format!("creating run directory {}", run_dir.display()))?;
+    let run_dir = epico_logger::reserve_run_dir(&log_dir_abs)
+        .with_context(|| format!("reserving run directory under {}", log_dir_abs.display()))?;
     std::env::set_var(epico_logger::RUN_DIR_ENV, &run_dir);
-    archive_config(config_path, &out.runtime_yaml, &run_dir);
+    archive_config(config_path, &out.runtime_yaml, &run_dir)?;
+    archive_provenance(
+        &root,
+        config_path,
+        &out,
+        &spec,
+        &run_dir,
+        compile_mode.unwrap_or("startup"),
+        cold_start_opt,
+        &agent,
+        &dispatcher,
+        source_binary.as_deref(),
+    )?;
     let log_dir_abs = run_dir;
-
-    // Native source/sink (option A): build the per-pipeline agent with the
-    // user's source/sink compiled in, and launch it instead of stock `master`.
-    // The bootstrap above still ensured the dispatcher binary exists (the agent
-    // resolves it even when it spawns none) and that epico_master compiles.
-    let agent = match &out.agent_manifest {
-        Some(manifest) => build::build_agent(manifest)?,
-        None => agent,
-    };
 
     println!("==> Log directory: {}", log_dir_abs.display());
     println!("==> Component mode: {}",
@@ -337,193 +663,495 @@ fn cmd_run(config_path: &Path, project_root: Option<&Path>, log_dir: &Path, aot:
         else { "startup-JIT (.wasm compiled at autoscaler start)" }
     );
 
-    match &spec.source {
-        Some(src) => run_orchestrated(
-            &agent,
-            &out.runtime_yaml,
-            &dispatcher,
-            &log_dir_abs,
-            &root,
+    let live_ui = {
+        #[cfg(unix)]
+        {
+            use std::io::IsTerminal;
+            !raw_logs && std::io::stdout().is_terminal() && std::io::stdin().is_terminal()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = raw_logs;
+            false
+        }
+    };
+
+    let source_opt = match &spec.source {
+        Some(src) => Some((
             src,
-        ),
-        None => build::run_pipeline(&agent, &out.runtime_yaml, Some(&dispatcher), &log_dir_abs),
+            source_binary
+                .as_deref()
+                .context("loadgen source binary was not resolved")?,
+        )),
+        None => None,
+    };
+
+    run_supervised(
+        &agent,
+        &out.runtime_yaml,
+        &dispatcher,
+        &log_dir_abs,
+        source_opt,
+        live_ui,
+    )
+}
+
+fn engine_settings_for(
+    spec: &config::PipelineSpec,
+    cold_start_opt: bool,
+) -> epico_engine::EngineSettings {
+    let maximums = spec
+        .stages
+        .iter()
+        .filter(|s| s.placement == spec.this_host)
+        .map(|stage| (stage.name.as_str(), stage.scaling.max_replicas))
+        .collect::<std::collections::HashMap<_, _>>();
+    let stage_max_sum = maximums.values().copied().sum::<usize>();
+    let budget_max = spec
+        .intents
+        .as_ref()
+        .and_then(|i| i.budget.as_ref())
+        .and_then(|b| b.max_instances);
+    let total_max = epico_engine::compute_pool_slots(
+        stage_max_sum,
+        spec.fusible
+            .iter()
+            .filter_map(|(a, b)| Some(maximums.get(a.as_str())? + maximums.get(b.as_str())?)),
+        budget_max,
+        3,
+    );
+    epico_engine::EngineSettings::new(cold_start_opt, total_max)
+}
+
+enum PeerExit {
+    Agent(std::process::ExitStatus),
+    Source(std::process::ExitStatus),
+}
+
+fn poll_peer_exit(
+    agent: &mut std::process::Child,
+    source: &mut std::process::Child,
+) -> std::io::Result<Option<PeerExit>> {
+    // Agent failure is the more dangerous condition because its dispatcher
+    // descendants may still own sockets. Prefer it when both children became
+    // ready between polls; the source status is still collected during cleanup.
+    if let Some(status) = agent.try_wait()? {
+        return Ok(Some(PeerExit::Agent(status)));
+    }
+    if let Some(status) = source.try_wait()? {
+        return Ok(Some(PeerExit::Source(status)));
+    }
+    Ok(None)
+}
+
+fn dump_run_log_tail(run_log: &Path, max_lines: usize) {
+    let Ok(text) = std::fs::read_to_string(run_log) else {
+        return;
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return;
+    }
+    eprintln!("==> Last lines of {}:", run_log.display());
+    for line in &lines[lines.len().saturating_sub(max_lines)..] {
+        eprintln!("    {line}");
     }
 }
 
-fn run_orchestrated(
+fn print_run_completion(log_dir: &Path, run_log: Option<&Path>) {
+    let summary_path = log_dir.join("master_summary.json");
+    if let Ok(raw) = std::fs::read_to_string(&summary_path) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let outcome = v["lifecycle"]["outcome"].as_str().unwrap_or("unknown");
+            let events = v["counters"]["events_received"].as_u64().unwrap_or(0);
+            let dur = v["duration"].as_f64().unwrap_or(0.0);
+            println!(
+                "==> Run complete  outcome={outcome}  events={events}  duration={dur:.1}s"
+            );
+            println!("    summary: {}", summary_path.display());
+            if let Some(rl) = run_log {
+                println!("    log:     {}", rl.display());
+            }
+            return;
+        }
+    }
+    println!("==> Run complete");
+    if let Some(rl) = run_log {
+        println!("    log:     {}", rl.display());
+    }
+}
+
+fn run_supervised(
     agent:        &Path,
     runtime_yaml: &Path,
     dispatcher:   &Path,
     log_dir:      &Path,
-    root:         &Path,
-    source:       &config::SourceSpec,
+    source:       Option<(&config::SourceSpec, &Path)>,
+    live_ui:      bool,
 ) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    let ready_tmp = tempfile::Builder::new()
-        .prefix("epico-ready-")
-        .suffix(".flag")
-        .tempfile()
-        .context("creating ready-file")?;
-    let ready_path = ready_tmp.path().to_path_buf();
-    drop(ready_tmp);
+    let ready_path = log_dir.join(".ready");
     if ready_path.exists() {
         let _ = std::fs::remove_file(&ready_path);
     }
+
+    let run_log_path = log_dir.join("run.log");
+    let run_log_file = if live_ui {
+        Some(
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&run_log_path)
+                .with_context(|| format!("opening {}", run_log_path.display()))?,
+        )
+    } else {
+        None
+    };
 
     println!("==> Starting agent");
     println!("    agent:      {}", agent.display());
     println!("    runtime:    {}", runtime_yaml.display());
     println!("    dispatcher: {}", dispatcher.display());
     println!("    ready-file: {}", ready_path.display());
+    if live_ui {
+        println!("    run-log:    {}", run_log_path.display());
+    }
 
     let mut agent_child = build::spawn_agent(
-        agent, runtime_yaml, Some(dispatcher), log_dir, &ready_path,
+        agent,
+        runtime_yaml,
+        Some(dispatcher),
+        log_dir,
+        &ready_path,
+        run_log_file.as_ref(),
     )?;
     let agent_pid = agent_child.id();
+    let mut process_group_guard = RunProcessGroupGuard::new(agent_pid);
 
     let sig_count = Arc::new(AtomicUsize::new(0));
     let sig_count_c = sig_count.clone();
     let _ = ctrlc::set_handler(move || {
         let n = sig_count_c.fetch_add(1, Ordering::Relaxed) + 1;
-        eprintln!("\n==> Ctrl+C received (#{n}) — propagating to children");
+        if !live_ui {
+            eprintln!("\n==> Ctrl+C received (#{n}) — propagating to children");
+        }
     });
 
     let ready_timeout = Duration::from_secs(30);
     let start = Instant::now();
+    let mut finished_before_ready: Option<std::process::ExitStatus> = None;
     loop {
         if ready_path.exists() {
             println!("==> Agent ready ({} ms)", start.elapsed().as_millis());
             break;
         }
         if let Ok(Some(status)) = agent_child.try_wait() {
+            // A short native-source pipeline can finish cleanly before we
+            // observe `.ready`; treat that as normal completion.
+            if source.is_none() && status.success() {
+                finished_before_ready = Some(status);
+                break;
+            }
+            let _ = kill_process_group(agent_pid);
+            if live_ui {
+                dump_run_log_tail(&run_log_path, 40);
+            }
             bail!(
                 "agent exited before becoming ready (status {:?})",
                 status.code()
             );
         }
         if start.elapsed() > ready_timeout {
-            let _ = agent_child.kill();
+            let _ = stop_group_and_reap(&mut agent_child, agent_pid, Duration::from_secs(5));
+            if live_ui {
+                dump_run_log_tail(&run_log_path, 40);
+            }
             bail!("agent did not become ready within {} s", ready_timeout.as_secs());
         }
         if sig_count.load(Ordering::Relaxed) > 0 {
-            let _ = agent_child.kill();
+            let _ = stop_group_and_reap(&mut agent_child, agent_pid, Duration::from_secs(5));
             bail!("interrupted while waiting for agent readiness");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let src_child_res = match source.kind.as_str() {
-        "loadgen" => spawn_loadgen(root, runtime_yaml, log_dir, &source.params),
-        other     => Err(anyhow::anyhow!(
-            "unknown source kind {:?} (expected: loadgen)", other
-        )),
-    };
-    let mut src_child = match src_child_res {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = send_sigint(agent_pid);
-            let _ = agent_child.wait();
-            return Err(e);
-        }
-    };
-
-    let source_status = loop {
-        if let Ok(Some(status)) = src_child.try_wait() {
-            break status;
-        }
-        if sig_count.load(Ordering::Relaxed) == 1 {
-            println!("==> Forwarding SIGINT to source");
-            let _ = send_sigint(src_child.id());
-        }
-        if sig_count.load(Ordering::Relaxed) >= 2 {
-            eprintln!("==> Second Ctrl+C — killing children");
-            let _ = src_child.kill();
-            let _ = agent_child.kill();
-            bail!("aborted by user");
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
-
-    // The source emits an EOS marker as its final message; the agent's collector
-    // recognizes it and self-exits cleanly once the pipeline has fully drained.
-    // Wait for that self-exit rather than SIGINT-ing immediately — an immediate
-    // signal races the in-flight drain, truncating the tail (run-to-run variance)
-    // and can orphan the agent's dispatcher children (the wedged-benchmark
-    // deadlock). SIGINT is only a fallback: if the user already Ctrl+C'd (no
-    // clean EOS is coming) we signal at once; otherwise we give the agent a
-    // bounded grace window to self-exit on EOS before nudging it.
-    let user_aborted = sig_count.load(Ordering::Relaxed) >= 1;
-    if user_aborted {
-        println!("==> Source exited via Ctrl+C; shutting down agent");
-        let _ = send_sigint(agent_pid);
-    } else {
-        println!(
-            "==> Source exited cleanly (code {:?}); waiting for agent to drain on EOS",
-            source_status.code()
-        );
+    if finished_before_ready.is_some() {
+        process_group_guard.finish();
+        print_run_completion(log_dir, live_ui.then_some(run_log_path.as_path()));
+        return Ok(());
     }
 
-    let drain_grace = std::env::var("EPICO_EOS_DRAIN_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(30);
-    let drain_deadline = Instant::now() + Duration::from_secs(drain_grace);
-    let mut signalled = user_aborted;
-    let mut kill_deadline: Option<Instant> = if user_aborted {
-        Some(Instant::now() + Duration::from_secs(10))
+    let mut src_child: Option<std::process::Child> = match source {
+        Some((src, source_binary)) => {
+            let child_res = match src.kind.as_str() {
+                "loadgen" => spawn_loadgen(
+                    source_binary,
+                    runtime_yaml,
+                    log_dir,
+                    &src.params,
+                    agent_pid,
+                    run_log_file.as_ref(),
+                ),
+                other => Err(anyhow::anyhow!(
+                    "unknown source kind {:?} (expected: loadgen)", other
+                )),
+            };
+            match child_res {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    let agent_status = stop_group_and_reap(
+                        &mut agent_child,
+                        agent_pid,
+                        Duration::from_secs(5),
+                    );
+                    eprintln!(
+                        "==> Agent cleanup after source spawn failure: {:?}",
+                        agent_status.and_then(|status| status.code())
+                    );
+                    return Err(e);
+                }
+            }
+        }
+        None => None,
+    };
+
+    let mut screen = if live_ui {
+        Some(ctl::LiveScreen::enter(
+            log_dir,
+            Some(run_log_path.clone()),
+            "stop",
+        ))
     } else {
         None
     };
 
-    let agent_status = loop {
-        if let Ok(Some(status)) = agent_child.try_wait() {
-            break status; // clean EOS-driven self-exit (or SIGINT took effect)
-        }
-        // A user Ctrl+C during the drain still forces a prompt shutdown.
-        if !signalled && sig_count.load(Ordering::Relaxed) >= 1 {
-            println!("==> Ctrl+C during drain — forwarding SIGINT to agent");
-            let _ = send_sigint(agent_pid);
-            signalled = true;
-            kill_deadline = Some(Instant::now() + Duration::from_secs(10));
-        }
-        // Fallback: agent didn't self-exit on EOS within the grace window.
-        if !signalled && Instant::now() > drain_deadline {
-            eprintln!("==> Agent did not self-exit within {drain_grace} s of EOS — sending SIGINT");
-            let _ = send_sigint(agent_pid);
-            signalled = true;
-            kill_deadline = Some(Instant::now() + Duration::from_secs(10));
-        }
-        // Hard kill if it ignores SIGINT too.
-        if let Some(kd) = kill_deadline {
-            if Instant::now() > kd {
-                eprintln!("==> Agent did not shut down after SIGINT — killing");
-                let _ = agent_child.kill();
-                break agent_child.wait().unwrap_or_else(|_| std::process::exit(1));
+    let mut sigint_forwarded = false;
+
+    // ── Phase 1: wait for source (or standalone native-source agent) ─────────
+    let mut standalone_agent_status: Option<std::process::ExitStatus> = None;
+    let source_status: Option<std::process::ExitStatus> = if let Some(ref mut src) = src_child {
+        let status = loop {
+            match poll_peer_exit(&mut agent_child, src)
+                .context("polling orchestrated agent/source children")?
+            {
+                Some(PeerExit::Source(status)) => break status,
+                Some(PeerExit::Agent(agent_status)) => {
+                    // A fast source (e.g. `profile: tp`) can send EOS and the agent
+                    // can finish draining before the source process itself exits.
+                    // That is a normal completion: let the source exit on its own.
+                    if agent_status.success() {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        let source_exit = loop {
+                            match src.try_wait() {
+                                Ok(Some(status)) => break Some(status),
+                                Ok(None) if Instant::now() < deadline => {
+                                    std::thread::sleep(Duration::from_millis(25));
+                                }
+                                _ => break None,
+                            }
+                        };
+                        if let Some(status) = source_exit.filter(|s| s.success()) {
+                            standalone_agent_status = Some(agent_status);
+                            break status;
+                        }
+                    }
+                    screen.take();
+                    let _ = send_sigint(src.id());
+                    let source_status = wait_or_kill(src, Duration::from_secs(5));
+                    if live_ui {
+                        dump_run_log_tail(&run_log_path, 40);
+                    }
+                    bail!(
+                        "agent exited while source was active (agent status {:?}, source status {:?})",
+                        agent_status.code(),
+                        source_status.and_then(|status| status.code())
+                    );
+                }
+                None => {}
             }
-        }
-        std::thread::sleep(Duration::from_millis(50));
+            if let Some(ref mut sc) = screen {
+                let note = (sig_count.load(Ordering::Relaxed) >= 1)
+                    .then_some("SHUTTING DOWN (Ctrl+C)...");
+                if sc.tick(note) == ctl::ScreenAction::Quit {
+                    sig_count.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if sig_count.load(Ordering::Relaxed) == 1 && !sigint_forwarded {
+                sigint_forwarded = true;
+                if !live_ui {
+                    println!("==> Forwarding SIGINT to run process group");
+                }
+                let _ = send_group_sigint(agent_pid);
+            }
+            if sig_count.load(Ordering::Relaxed) >= 2 {
+                screen.take();
+                eprintln!("==> Second Ctrl+C — killing children");
+                let _ = kill_process_group(agent_pid);
+                let _ = src.kill();
+                let _ = agent_child.kill();
+                let _ = src.wait();
+                let _ = agent_child.wait();
+                bail!("aborted by user");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        Some(status)
+    } else {
+        // Native-source pipeline: supervise the agent directly with the same
+        // live screen and Ctrl+C handling.
+        let mut kill_deadline: Option<Instant> = None;
+        let status = loop {
+            if let Ok(Some(status)) = agent_child.try_wait() {
+                break status;
+            }
+            if let Some(ref mut sc) = screen {
+                let note = (sig_count.load(Ordering::Relaxed) >= 1)
+                    .then_some("SHUTTING DOWN (Ctrl+C)...");
+                if sc.tick(note) == ctl::ScreenAction::Quit {
+                    sig_count.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if sig_count.load(Ordering::Relaxed) == 1 && !sigint_forwarded {
+                sigint_forwarded = true;
+                if !live_ui {
+                    println!("==> Forwarding SIGINT to run process group");
+                }
+                let _ = send_group_sigint(agent_pid);
+                kill_deadline = Some(Instant::now() + Duration::from_secs(10));
+            }
+            if sig_count.load(Ordering::Relaxed) >= 2
+                || kill_deadline.is_some_and(|kd| Instant::now() > kd)
+            {
+                screen.take();
+                eprintln!("==> Force-killing agent");
+                let _ = kill_process_group(agent_pid);
+                let _ = agent_child.kill();
+                let _ = agent_child.wait();
+                bail!("aborted by user");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        standalone_agent_status = Some(status);
+        None
     };
 
-    if !source_status.success() {
-        bail!("source exited with status {:?}", source_status.code());
+    if let Some(source_status) = source_status {
+        if !source_status.success() {
+            screen.take();
+            let _ = send_group_sigint(agent_pid);
+            let agent_status = wait_or_kill(&mut agent_child, Duration::from_secs(10));
+            if live_ui {
+                dump_run_log_tail(&run_log_path, 40);
+            }
+            bail!(
+                "source exited with status {:?}; agent cleanup status {:?}",
+                source_status.code(),
+                agent_status.and_then(|status| status.code())
+            );
+        }
     }
+
+    // ── Phase 2: wait for agent EOS drain (orchestrated source runs) ─────────
+    let agent_status = if let Some(status) = standalone_agent_status {
+        status
+    } else {
+        let user_aborted = sig_count.load(Ordering::Relaxed) >= 1;
+        if user_aborted {
+            if !live_ui {
+                println!("==> Source exited via Ctrl+C; shutting down agent");
+            }
+            if !sigint_forwarded {
+                let _ = send_group_sigint(agent_pid);
+            }
+        } else if !live_ui {
+            println!(
+                "==> Source exited cleanly (code {:?}); waiting for agent to drain on EOS",
+                source_status.and_then(|s| s.code())
+            );
+        }
+
+        let drain_grace = std::env::var("EPICO_EOS_DRAIN_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(30);
+        let drain_deadline = Instant::now() + Duration::from_secs(drain_grace);
+        let mut signalled = user_aborted;
+        let mut kill_deadline: Option<Instant> = if user_aborted {
+            Some(Instant::now() + Duration::from_secs(10))
+        } else {
+            None
+        };
+
+        loop {
+            if let Ok(Some(status)) = agent_child.try_wait() {
+                break status;
+            }
+            if let Some(ref mut sc) = screen {
+                let note = if signalled {
+                    "SHUTTING DOWN..."
+                } else {
+                    "DRAINING ON EOS..."
+                };
+                if sc.tick(Some(note)) == ctl::ScreenAction::Quit {
+                    sig_count.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if !signalled && sig_count.load(Ordering::Relaxed) >= 1 {
+                if !live_ui {
+                    println!("==> Ctrl+C during drain — forwarding SIGINT to agent");
+                }
+                let _ = send_group_sigint(agent_pid);
+                signalled = true;
+                kill_deadline = Some(Instant::now() + Duration::from_secs(10));
+            }
+            if !signalled && Instant::now() > drain_deadline {
+                if !live_ui {
+                    eprintln!("==> Agent did not self-exit within {drain_grace} s of EOS — sending SIGINT");
+                }
+                let _ = send_group_sigint(agent_pid);
+                signalled = true;
+                kill_deadline = Some(Instant::now() + Duration::from_secs(10));
+            }
+            if let Some(kd) = kill_deadline {
+                if Instant::now() > kd {
+                    screen.take();
+                    eprintln!("==> Agent did not shut down after SIGINT — killing");
+                    let _ = kill_process_group(agent_pid);
+                    let _ = agent_child.kill();
+                    match agent_child.wait() {
+                        Ok(status) => break status,
+                        Err(error) => return Err(error).context("reaping killed agent"),
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+
+    screen.take();
+
     if !agent_status.success() {
+        if live_ui {
+            dump_run_log_tail(&run_log_path, 40);
+        }
         bail!("agent exited with status {:?}", agent_status.code());
     }
-    println!("==> Run complete");
+    process_group_guard.finish();
+    print_run_completion(log_dir, live_ui.then_some(run_log_path.as_path()));
     Ok(())
 }
 
 fn spawn_loadgen(
-    root:         &Path,
+    loadgen:      &Path,
     runtime_yaml: &Path,
     log_dir:      &Path,
     params:       &std::collections::BTreeMap<String, serde_yaml::Value>,
+    process_group: u32,
+    log_output:   Option<&std::fs::File>,
 ) -> Result<std::process::Child> {
-    let loadgen = root.join("target").join("release").join("epico-loadgen");
     if !loadgen.exists() {
         bail!(
             "epico-loadgen binary not found at {}. Run `cargo build \
@@ -532,11 +1160,13 @@ fn spawn_loadgen(
         );
     }
 
-    println!("==> Starting source (loadgen)");
-    println!("    binary:     {}", loadgen.display());
-    println!("    runtime:    {}", runtime_yaml.display());
+    if log_output.is_none() {
+        println!("==> Starting source (loadgen)");
+        println!("    binary:     {}", loadgen.display());
+        println!("    runtime:    {}", runtime_yaml.display());
+    }
 
-    let mut cmd = std::process::Command::new(&loadgen);
+    let mut cmd = std::process::Command::new(loadgen);
     cmd.arg("--config").arg(runtime_yaml);
     cmd.arg("--log-dir").arg(log_dir);
 
@@ -553,7 +1183,24 @@ fn spawn_loadgen(
             }
         };
         cmd.arg(&flag).arg(&s);
-        println!("    {} {}", flag, s);
+        if log_output.is_none() {
+            println!("    {} {}", flag, s);
+        }
+    }
+
+    if let Some(file) = log_output {
+        cmd.stdout(std::process::Stdio::from(
+            file.try_clone().context("cloning run.log for loadgen stdout")?,
+        ));
+        cmd.stderr(std::process::Stdio::from(
+            file.try_clone().context("cloning run.log for loadgen stderr")?,
+        ));
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(process_group as i32);
     }
 
     cmd.spawn()
@@ -566,27 +1213,111 @@ fn send_sigint(pid: u32) -> std::io::Result<()> {
     if r == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
 }
 
+#[cfg(unix)]
+fn send_group_sigint(group: u32) -> std::io::Result<()> {
+    let result = unsafe { libc::kill(-(group as libc::pid_t), libc::SIGINT) };
+    if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(not(unix))]
+fn send_group_sigint(group: u32) -> std::io::Result<()> { send_sigint(group) }
+
+#[cfg(unix)]
+fn kill_process_group(group: u32) -> std::io::Result<()> {
+    let result = unsafe { libc::kill(-(group as libc::pid_t), libc::SIGKILL) };
+    if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_group: u32) -> std::io::Result<()> { Ok(()) }
+
+/// Last-resort ownership boundary for an orchestrated run. All ordinary paths
+/// still signal and reap their direct children so statuses remain available;
+/// this guard additionally guarantees that an early `?`, error return, or
+/// panic cannot leave dispatcher/source descendants in the run's process
+/// group alive.
+struct RunProcessGroupGuard {
+    group: u32,
+    armed: bool,
+}
+
+impl RunProcessGroupGuard {
+    fn new(group: u32) -> Self { Self { group, armed: true } }
+
+    fn finish(&mut self) {
+        // The direct children have exited successfully. Sweep any descendant
+        // that violated its parent's shutdown contract before disarming.
+        let _ = kill_process_group(self.group);
+        self.armed = false;
+    }
+}
+
+impl Drop for RunProcessGroupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = kill_process_group(self.group);
+        }
+    }
+}
+
+fn wait_or_kill(
+    child: &mut std::process::Child,
+    grace: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                return child.wait().ok();
+            }
+        }
+    }
+}
+
+fn stop_group_and_reap(
+    child: &mut std::process::Child,
+    process_group: u32,
+    grace: std::time::Duration,
+) -> Option<std::process::ExitStatus> {
+    let _ = send_group_sigint(process_group);
+    let deadline = std::time::Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            _ => {
+                let _ = kill_process_group(process_group);
+                let _ = child.kill();
+                return child.wait().ok();
+            }
+        }
+    }
+}
+
 #[cfg(not(unix))]
 fn send_sigint(_pid: u32) -> std::io::Result<()> { Ok(()) }
 
 fn cmd_bootstrap(project_root: Option<&Path>, cold_start_opt: bool) -> Result<()> {
     let root = resolve_root_for_rootless_cmd(Path::new("pipeline.yaml"), project_root)?;
 
-    build::bootstrap_runtime(&root, cold_start_opt)?;
-
-    let release_dir = root.join("target").join("release");
-    let agent = release_dir.join("master");
-    let dispatcher = release_dir.join("dispatcher");
+    let binaries = build::bootstrap_runtime(&root, cold_start_opt)?;
     println!("==> Bootstrap complete.");
-    println!("    agent:      {}", agent.display());
-    println!("    dispatcher: {}", dispatcher.display());
+    println!("    agent:      {}", binaries.master.display());
+    println!("    dispatcher: {}", binaries.dispatcher.display());
     Ok(())
 }
 
 fn cmd_clean(config_path: &Path, project_root: Option<&Path>) -> Result<()> {
     let root = resolve_root_for_rootless_cmd(config_path, project_root)?;
 
-    let target_dir = root.join("target");
+    let target_dir = root.join("target").join("epico");
     if target_dir.exists() {
         std::fs::remove_dir_all(&target_dir)
             .with_context(|| format!("removing {:?}", target_dir))?;

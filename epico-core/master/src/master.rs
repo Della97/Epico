@@ -5,7 +5,7 @@
 //! events, and queue-depth history — everything load.py needs.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::collections::{HashMap, HashSet};
@@ -17,14 +17,17 @@ use epico_logger::{error, info, warn};
 
 mod autoscaler;
 mod config;
+mod control;
 mod controller;
 mod conversion;
+mod dataset_source;
 pub mod envelope;
 mod eos;
 mod host;
+mod intents;
 mod inproc;
 mod morph;
-mod pipeline_validator;
+mod scaling;
 mod spsc;
 mod supervisor;
 mod telemetry;
@@ -39,15 +42,147 @@ pub use host::HostState;
 // `epico_master::wire::EventBuilder`.
 pub use epico_wire as wire;
 
-use crate::config::{default_wasm_path, stage_owned_by, Config};
+use crate::config::{stage_owned_by, Config};
+use epico_engine::spec::default_wasm_path;
 use crate::inproc::Edge;
 use crate::spsc::{SpscMesh, EdgeInSrc, EdgeOutSrc};
 use crate::telemetry::{collector::CollectorStats, summary::build_summary, RunTelemetry};
 
-/// Substring every EOS marker contains; the collector scans for it (cheap)
-/// before the confirming JSON parse. Must be matched with a window of its own
-/// length — a wrong window size silently never matches and the run never ends.
-const EOS_NEEDLE: &[u8] = b"__epico_eos";
+const TASK_STARTING: u8 = 0;
+const TASK_READY: u8 = 1;
+const TASK_START_FAILED: u8 = 2;
+
+/// Readiness is fail-closed even when a task unwinds through a library call.
+/// A task explicitly publishes READY only after acquiring its startup
+/// resources; returning before that point or panicking at any point publishes
+/// FAILED for the owning agent to observe.
+struct OwnedTaskStartupGuard {
+    state: Arc<AtomicU8>,
+}
+
+impl OwnedTaskStartupGuard {
+    fn new(state: Arc<AtomicU8>) -> Self {
+        Self { state }
+    }
+
+    fn mark_ready(&mut self) {
+        self.state.store(TASK_READY, Ordering::Release);
+    }
+
+    fn mark_failed(&mut self) {
+        self.state.store(TASK_START_FAILED, Ordering::Release);
+    }
+}
+
+impl Drop for OwnedTaskStartupGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() || self.state.load(Ordering::Acquire) == TASK_STARTING {
+            self.mark_failed();
+        }
+    }
+}
+
+struct OwnedSourceTask {
+    name: &'static str,
+    handle: std::thread::JoinHandle<()>,
+    startup: Arc<AtomicU8>,
+    /// Socket ingress is a service and must remain live until shutdown. A
+    /// finite native/generated source is allowed to finish after emitting EOS.
+    must_stay_live: bool,
+}
+
+fn owned_task_exit_is_unexpected(
+    startup_state: u8,
+    is_finished: bool,
+    must_stay_live: bool,
+    shutdown: bool,
+) -> bool {
+    !shutdown
+        && (startup_state == TASK_START_FAILED || (must_stay_live && is_finished))
+}
+
+fn wait_owned_task_readiness(
+    name: &str,
+    startup: &AtomicU8,
+    handle: &std::thread::JoinHandle<()>,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match startup.load(Ordering::Acquire) {
+            TASK_READY => return Ok(()),
+            TASK_START_FAILED => {
+                return Err(format!("owned task {name:?} failed during startup"));
+            }
+            _ if handle.is_finished() => {
+                return Err(format!("owned task {name:?} exited before readiness"));
+            }
+            _ => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "owned task {name:?} readiness timed out after {} ms",
+                timeout.as_millis(),
+            ));
+        }
+        if supervisor::SHUTDOWN.load(Ordering::Acquire) {
+            return Err(format!(
+                "run failed while waiting for owned task {name:?} readiness",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn compile_mode_allows_component_warmup(mode: &str) -> bool {
+    // Only warm Cranelift at startup in `"startup"` mode — `"aot"` uses
+    // precompiled `.cwasm` and `"jit"` deliberately defers compilation to
+    // cold-start measurement.
+    mode == "startup"
+}
+
+fn effective_compile_mode(requested: &str) -> &'static str {
+    if requested == "aot" { "aot" } else { "jit" }
+}
+
+fn wait_source_readiness(tasks: &[OwnedSourceTask], timeout: Duration) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let mut waiting = Vec::new();
+        for task in tasks {
+            match task.startup.load(Ordering::Acquire) {
+                TASK_READY => {}
+                TASK_START_FAILED => {
+                    return Err(format!("owned source task {:?} failed during startup", task.name));
+                }
+                _ if task.handle.is_finished() => {
+                    return Err(format!(
+                        "owned source task {:?} exited before readiness",
+                        task.name,
+                    ));
+                }
+                _ => waiting.push(task.name),
+            }
+        }
+        if waiting.is_empty() {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(format!(
+                "owned source readiness timed out after {} ms: {}",
+                timeout.as_millis(),
+                waiting.join(","),
+            ));
+        }
+        if supervisor::SHUTDOWN.load(Ordering::Acquire) {
+            return Err(format!(
+                "run failed while waiting for owned source readiness: {}",
+                waiting.join(","),
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
 
 // ── CLI ──────────────────────────────────────────────────────────────────────
 
@@ -68,7 +203,8 @@ pub struct Args {
     log_dir: PathBuf,
 
     /// If set, create this file (empty) once all dispatchers are bound and
-    /// autoscalers are running. A client orchestrator (e.g. the `epico`
+    /// every stage has completed component/control setup plus its required
+    /// initial worker initialization. A client orchestrator (e.g. the `epico`
     /// CLI when launching loadgen alongside the master) polls for this file
     /// before sending traffic, so early events aren't lost to cold sockets.
     #[arg(long)]
@@ -90,6 +226,16 @@ pub fn parse_args() -> Args {
 /// `EPICO_SOURCE_GEN`, or the PULL ingress); a generated per-pipeline binary
 /// passes a user-compiled `EventSource`/`EventSink` so source and sink logic is
 /// native code linked into the agent rather than a separate process or wasm.
+///
+/// # Process scope
+///
+/// This is currently a one-agent-per-process entry point, not a repeatable
+/// embedded-runtime API. It installs process-global signal handlers, reads and
+/// writes process-global environment variables, owns process-wide child
+/// supervision state, and terminates the process on fatal outcomes. Do not call
+/// it more than once or concurrently from a host application. Repeated embedded
+/// use remains unsupported until those responsibilities move behind an
+/// instance-scoped API that returns a structured result instead of exiting.
 pub fn run_agent(
     args: Args,
     custom_source: Option<SourceFactory>,
@@ -133,6 +279,55 @@ pub fn run_agent(
     info!(log, "starting", config = args.config.display(), log_dir = args.log_dir.display());
 
     let mut config = load_config(&args.config, &log);
+    let overrides = crate::config::RuntimeOverrides::from_env().unwrap_or_else(|error| {
+        error!(log, "invalid runtime environment override", err = error);
+        std::process::exit(1);
+    });
+    if let Some(value) = overrides.init_budget_ms {
+        config.init_budget_ms = value;
+    }
+    if let Some(value) = overrides.event_budget_ms {
+        config.event_budget_ms = value;
+    }
+    if let Some(value) = overrides.epoch_tick_ms {
+        config.epoch_tick_ms = value;
+    }
+    if let Some(ref value) = overrides.edge_impl {
+        config.edge_impl = value.clone();
+    }
+    if let Some(value) = overrides.edge_cap {
+        config.edge_cap = value;
+    }
+    if let Some(value) = overrides.spsc_ring_cap {
+        config.spsc_ring_cap = value;
+    }
+    if let Some(ref value) = overrides.source_format {
+        config.source_format = value.clone();
+    }
+    // Bridge `source_format: binary` into `EPICO_SOURCE_FORMAT` for native
+    // `source.rs` crates HERE — while still single-threaded, before any
+    // background threads spawn (avoids POSIX UB from concurrent set_var/getenv).
+    if matches!(config.source_format.as_str(), "binary" | "epico-binary")
+        && std::env::var_os("EPICO_SOURCE_FORMAT").is_none()
+    {
+        std::env::set_var("EPICO_SOURCE_FORMAT", "binary");
+    }
+    if let Err(error) = config.validate_effective() {
+        error!(log, "invalid effective runtime configuration after environment overrides", err = error);
+        std::process::exit(1);
+    }
+    host::configure_guest_budgets(host::GuestBudgets {
+        init_ms: config.init_budget_ms,
+        event_ms: config.event_budget_ms,
+        epoch_tick_ms: config.epoch_tick_ms,
+    })
+    .unwrap_or_else(|error| {
+        error!(log, "failed to configure guest execution budgets", err = error);
+        std::process::exit(1);
+    });
+    for diagnostic in config.effective_diagnostics() {
+        warn!(log, "effective configuration diagnostic", detail = diagnostic);
+    }
     validate_pipeline(&config, &log);
     apply_placement_filter(&mut config, &log);
 
@@ -146,39 +341,34 @@ pub fn run_agent(
     // source's ingestion from the external producer. Ingress implies edges.
     // Single-host assumption: all stages are co-located. In-process stages keep
     // min_replicas > 0 (workers spawn via the min-replica path).
-    let source_gen = std::env::var("EPICO_SOURCE_GEN")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
-    let inproc_ingress = custom_source.is_some()
-        || source_gen
-        || std::env::var("EPICO_INPROC_INGRESS")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
+    let source_gen = overrides.source_gen.unwrap_or(false);
+    let has_inproc_source_node =
+        custom_source.is_some() || config.dataset_source.is_some() || source_gen;
+    let inproc_ingress = has_inproc_source_node
+        || overrides.inproc_ingress.unwrap_or(false)
         || matches!(config.ingress_mode.as_str(), "inprocess" | "inproc");
     let inproc_edges = inproc_ingress
-        || std::env::var("EPICO_INPROC_EDGES")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false)
+        || overrides.inproc_edges.unwrap_or(false)
         || matches!(config.edge_impl.as_str(), "mpmc" | "spsc");
     let mut input_edges:  HashMap<String, EdgeInSrc>  = HashMap::new();
     // Per stage: one handle per out-edge, index-aligned with `config.succs()`
     // (and therefore with the stage's `outputs:` endpoints).
     let mut output_edges: HashMap<String, Vec<EdgeOutSrc>> = HashMap::new();
     let mut skip_dispatchers: HashSet<String> = HashSet::new();
-    let mut ingress_source_edge: Option<Edge> = None;
+    let mut ingress_source_edge: Option<EdgeOutSrc> = None;
     let mut egress_sink_edge:    Option<Edge> = None;
+    let source_threads_cfg = overrides
+        .source_threads
+        .or(config.source_threads)
+        .unwrap_or(1usize)
+        .max(1);
     // Env var overrides the config value for ad-hoc experiments; config drives
     // the default so the YAML is the single source of truth for reproducible runs.
-    let edge_cap = std::env::var("EPICO_EDGE_CAP")
-        .ok().and_then(|v| v.parse::<usize>().ok()).filter(|&c| c > 0)
-        .unwrap_or(config.edge_cap);
+    let edge_cap = overrides.edge_cap.unwrap_or(config.edge_cap);
     // Transport: env var overrides config; config drives the default.
     // "" / "zmq" / anything unknown → MPMC (crossbeam ring) for backward compat.
-    let edge_impl = std::env::var("EPICO_EDGE_IMPL")
-        .unwrap_or_else(|_| config.edge_impl.clone());
-    let spsc_ring_cap = std::env::var("EPICO_SPSC_RING_CAP")
-        .ok().and_then(|v| v.parse::<usize>().ok()).filter(|&c| c > 0)
-        .unwrap_or(config.spsc_ring_cap);
+    let edge_impl = overrides.edge_impl.clone().unwrap_or_else(|| config.edge_impl.clone());
+    let spsc_ring_cap = overrides.spsc_ring_cap.unwrap_or(config.spsc_ring_cap);
     if inproc_edges {
         // One input queue per CONSUMER stage, shared by every upstream stage
         // that feeds it (M1 design D1) — that is what makes fan-in native:
@@ -248,12 +438,28 @@ pub fn run_agent(
         // M1 supports exactly one source stage (in-degree 0).
         let source_name = config.sources().first().map(|s| s.name.clone());
         if let Some(first) = source_name {
-            let edge = Edge::new(edge_cap);
-            input_edges.insert(first.clone(), EdgeInSrc::Ring(edge.clone()));
-            ingress_source_edge = Some(edge);
+            if has_inproc_source_node && edge_impl == "spsc" {
+                let n_prod = source_threads_cfg.max(1);
+                let n_cons = config.max_consumers(&first).max(1);
+                let mesh = Arc::new(SpscMesh::new(n_prod, n_cons, spsc_ring_cap));
+                input_edges.insert(first.clone(), EdgeInSrc::Mesh(mesh.clone()));
+                ingress_source_edge = Some(EdgeOutSrc::Mesh { mesh, base: 0 });
+                info!(
+                    log,
+                    "in-process ingress (spsc)",
+                    to = first,
+                    producers = n_prod,
+                    consumers = n_cons,
+                    cap = spsc_ring_cap
+                );
+            } else {
+                let edge = Edge::new(edge_cap);
+                input_edges.insert(first.clone(), EdgeInSrc::Ring(edge.clone()));
+                ingress_source_edge = Some(EdgeOutSrc::Ring(edge));
+                info!(log, "in-process ingress (source pump)", to = first, cap = edge_cap);
+            }
             let bare = first.strip_prefix("fn-").unwrap_or(&first);
             skip_dispatchers.insert(format!("dispatch-{}", bare));
-            info!(log, "in-process ingress (source pump)", to = first, cap = edge_cap);
         }
         // Sink stages → collector: the collector drains their Edge in process
         // instead of binding a PULL socket. No egress socket on a host. Every
@@ -274,16 +480,21 @@ pub fn run_agent(
     supervisor::install_shutdown_handler();
 
     if args.launch_dispatchers {
-        let bin = supervisor::resolve_dispatcher_binary(args.dispatcher_bin.as_deref())
-            .unwrap_or_else(|e| {
-                error!(log, "dispatcher binary not found", err = e);
-                std::process::exit(1);
-            });
         let dispatchers_to_spawn: Vec<_> = config.dispatchers.iter()
             .filter(|d| !skip_dispatchers.contains(&d.name))
             .cloned()
             .collect();
-        supervisor::spawn_dispatchers(&dispatchers_to_spawn, &bin, &log);
+        if !dispatchers_to_spawn.is_empty() {
+            let bin = supervisor::resolve_dispatcher_binary(args.dispatcher_bin.as_deref())
+                .unwrap_or_else(|e| {
+                    error!(log, "dispatcher binary not found", err = e);
+                    std::process::exit(1);
+                });
+            if let Err(e) = supervisor::spawn_dispatchers(&dispatchers_to_spawn, &bin, &log) {
+                error!(log, "dispatcher launch failed", err = format!("{e:#}"));
+                std::process::exit(1);
+            }
+        }
     }
 
     // ── Instance-pool sizing, with fusion headroom ────────────────────────────
@@ -308,13 +519,29 @@ pub fn run_agent(
                                   a = a, b = b, reason = reason.as_str()),
         }
     }
-    let base_max: usize = config.pipeline.iter().map(|s| s.slo.max_replicas).sum();
-    let fusion_headroom: usize = fusible.iter()
-        .filter_map(|(a, b)| config.fused_max_replicas(a, b))
-        .map(|max_ab| 2 * max_ab)
-        .sum();
-    let total_max = base_max + fusion_headroom;
-    let engine = host::build_engine(total_max);
+    let fuse_impl = overrides.effective_fuse_impl();
+    let slots_per_fused = match fuse_impl {
+        crate::config::FuseImpl::Composed => 3,
+        crate::config::FuseImpl::Chain => 2,
+    };
+    let stage_max_sum: usize = config.pipeline.iter().map(|s| s.slo.max_replicas).sum();
+    let budget_max = config
+        .intents
+        .as_ref()
+        .and_then(|i| i.budget.as_ref())
+        .and_then(|b| b.max_instances);
+    let total_max = epico_engine::compute_pool_slots(
+        stage_max_sum,
+        fusible.iter().filter_map(|(a, b)| config.fused_max_replicas(a, b)),
+        budget_max,
+        slots_per_fused,
+    );
+    let base_max = stage_max_sum.max(budget_max.unwrap_or(0));
+    let fusion_headroom = total_max.saturating_sub(base_max);
+    let allow_component_warmup = compile_mode_allows_component_warmup(&config.compile_mode);
+    let mut engine_runtime = host::build_engine(total_max, allow_component_warmup);
+    let engine = engine_runtime.engine().clone();
+    let engine_settings = engine_runtime.settings().clone();
     info!(log, "engine ready",
           max_replicas_total = total_max,
           stage_replicas = base_max,
@@ -339,6 +566,7 @@ pub fn run_agent(
     // Skipped silently if the first stage's wasm path can't be resolved
     // or the compile fails — non-fatal, the autoscaler will surface any
     // real error when it tries the same compile.
+    if allow_component_warmup {
     if let Some(first_stage) = config.sources().first().copied().or_else(|| config.pipeline.first()) {
         if let Some(wasm_path) = first_stage.wasm.as_ref() {
             let t_warm = std::time::Instant::now();
@@ -360,11 +588,15 @@ pub fn run_agent(
             }
         }
     }
+    }
 
     // ── Collector thread ──────────────────────────────────────────────────────
     // Binds a ZMQ PULL socket on the last stage's output endpoint.
     // Receives every event that exits the pipeline, measures e2e latency.
     let telemetry = Arc::new(Mutex::new(RunTelemetry::default()));
+    let physical_transfers = Arc::new(
+        crate::telemetry::physical::PhysicalTransferRegistry::default(),
+    );
     let test_start = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -398,10 +630,50 @@ pub fn run_agent(
     let col_egress    = egress_sink_edge;
     let col_timings   = timings.clone();
     let col_live      = live_stats.clone();
+    let terminal_complete = Arc::new(AtomicBool::new(false));
+    let col_terminal_complete = terminal_complete.clone();
+    let terminal_stages: Vec<String> = config
+        .sinks()
+        .into_iter()
+        .map(|stage| stage.name.clone())
+        .collect();
 
+    // Intent attainment: reads lock-free LiveStatsHandle (no per-event mutex).
+    let mut bg_handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let intent_state = config.intents.as_ref().map(|spec| {
+        let state = Arc::new(crate::intents::IntentState::default());
+        let (spec, live_c, tel, st, running) = (
+            spec.clone(),
+            live_stats.clone(),
+            telemetry.clone(),
+            state.clone(),
+            col_running.clone(),
+        );
+        bg_handles.push(std::thread::spawn(move || {
+            crate::intents::run_evaluator(spec, live_c, tel, st, test_start_instant, running)
+        }));
+        state
+    });
+
+    let collector_startup = Arc::new(AtomicU8::new(TASK_STARTING));
+    let col_startup = collector_startup.clone();
     let collector_handle = std::thread::spawn(move || {
-        run_collector(&collector_uri, col_telemetry, col_running2, col_log, test_start,
-                      col_egress, custom_sink, col_timings, col_live);
+        let mut startup = OwnedTaskStartupGuard::new(col_startup);
+        run_collector(
+            &collector_uri,
+            col_telemetry,
+            col_running2,
+            col_log,
+            test_start,
+            test_start_instant,
+            col_egress,
+            custom_sink,
+            col_timings,
+            col_live,
+            terminal_stages,
+            col_terminal_complete,
+            &mut startup,
+        );
     });
 
     // ── Source (in-process ingress) ───────────────────────────────────────────
@@ -409,58 +681,122 @@ pub fn run_agent(
     // loadgen) for a pure pipeline-ceiling measurement. Otherwise it owns a PULL
     // where an external producer pushes. Either way it feeds the first Edge with
     // no credits — the Edge capacity is the flow control.
-    if let Some(edge) = ingress_source_edge {
+    let pipeline_ready_gate = Arc::new(AtomicBool::new(false));
+    let mut source_tasks: Vec<OwnedSourceTask> = Vec::new();
+    if let Some(edge_src) = ingress_source_edge {
         let src_log = log.with_component("master/source");
-        // Fan the source out across K threads on the (MPMC) ingress edge. One
-        // thread by default. Precedence: EPICO_SOURCE_THREADS env override >
-        // `source_threads:` from runtime.yaml (deploy field, roadmap item 1) > 1.
-        let threads = std::env::var("EPICO_SOURCE_THREADS")
-            .ok().and_then(|v| v.parse().ok())
-            .or(config.source_threads)
-            .unwrap_or(1usize).max(1);
-        // Native/in-process source emits binary when the pipeline asks for it
-        // (`source_format: binary`, roadmap item 2). EOS stays JSON regardless.
-        // EPICO_SOURCE_FORMAT env overrides for a same-binary A/B.
-        let source_binary = std::env::var("EPICO_SOURCE_FORMAT")
-            .ok()
-            .map(|v| {
-                let v = v.trim().to_ascii_lowercase();
-                v == "binary" || v == "epico-binary"
-            })
-            .unwrap_or_else(|| {
-                matches!(config.source_format.as_str(), "binary" | "epico-binary")
-            });
-        // Native sources (`run_source_native`, compiled from a user `source.rs`)
-        // read the format from the EPICO_SOURCE_FORMAT env, since the host can't
-        // change bytes the EventSource produces. Bridge the YAML knob onto the
-        // env (before spawning the source thread) so `source_format: binary`
-        // works for native sources without an explicit env var.
-        if source_binary {
-            std::env::set_var("EPICO_SOURCE_FORMAT", "binary");
-        }
+        // Fan the source out across K threads on the ingress edge. One thread
+        // by default. Precedence: EPICO_SOURCE_THREADS env override >
+        // `source_threads:` from runtime.yaml > 1.
+        let threads = source_threads_cfg;
+        let source_binary =
+            matches!(config.source_format.as_str(), "binary" | "epico-binary");
         if let Some(factory) = custom_source {
             // Native source logic linked into the agent (option A).
-            std::thread::spawn(move || {
-                run_source_native(edge, factory, threads, src_log);
+            let source_telemetry = telemetry.clone();
+            let startup = Arc::new(AtomicU8::new(TASK_STARTING));
+            let task_startup = startup.clone();
+            let ready_gate = pipeline_ready_gate.clone();
+            let handle = std::thread::spawn(move || {
+                let mut startup = OwnedTaskStartupGuard::new(task_startup);
+                run_source_native(
+                    edge_src,
+                    factory,
+                    threads,
+                    ready_gate,
+                    source_telemetry,
+                    src_log,
+                    &mut startup,
+                );
+            });
+            source_tasks.push(OwnedSourceTask {
+                name: "native-source",
+                handle,
+                startup,
+                must_stay_live: false,
+            });
+        } else if let Some(ds_spec) = config.dataset_source.clone() {
+            let source_telemetry = telemetry.clone();
+            let startup = Arc::new(AtomicU8::new(TASK_STARTING));
+            let task_startup = startup.clone();
+            let ready_gate = pipeline_ready_gate.clone();
+            let handle = std::thread::spawn(move || {
+                let mut startup = OwnedTaskStartupGuard::new(task_startup);
+                dataset_source::run_source_dataset(
+                    edge_src,
+                    ds_spec,
+                    threads,
+                    source_binary,
+                    ready_gate,
+                    source_telemetry,
+                    src_log,
+                    &mut startup,
+                );
+            });
+            source_tasks.push(OwnedSourceTask {
+                name: "dataset-source",
+                handle,
+                startup,
+                must_stay_live: false,
             });
         } else if source_gen {
             let count = std::env::var("EPICO_SOURCE_COUNT")
                 .ok().and_then(|v| v.parse().ok()).unwrap_or(5_000_000u64);
             let sensors = std::env::var("EPICO_SOURCE_SENSORS")
                 .ok().and_then(|v| v.parse().ok()).unwrap_or(100usize);
-            std::thread::spawn(move || {
-                run_source_gen(edge, count, sensors, threads, source_binary, src_log);
+            let source_telemetry = telemetry.clone();
+            let startup = Arc::new(AtomicU8::new(TASK_STARTING));
+            let task_startup = startup.clone();
+            let ready_gate = pipeline_ready_gate.clone();
+            let handle = std::thread::spawn(move || {
+                let mut startup = OwnedTaskStartupGuard::new(task_startup);
+                run_source_gen(
+                    edge_src,
+                    count,
+                    sensors,
+                    threads,
+                    source_binary,
+                    ready_gate,
+                    source_telemetry,
+                    src_log,
+                    &mut startup,
+                );
+            });
+            source_tasks.push(OwnedSourceTask {
+                name: "generated-source",
+                handle,
+                startup,
+                must_stay_live: false,
             });
         } else {
+            let EdgeOutSrc::Ring(edge) = edge_src else {
+                unreachable!("socket ingress always allocates an MPMC ring");
+            };
             let ingress_uri = config.dispatchers.iter()
                 .find_map(|d| d.push_uri.clone())
                 .unwrap_or_else(|| "ipc:///tmp/epico-ingress".to_string());
-            std::thread::spawn(move || {
-                run_source(ingress_uri, edge, src_log);
+            let source_telemetry = telemetry.clone();
+            let startup = Arc::new(AtomicU8::new(TASK_STARTING));
+            let task_startup = startup.clone();
+            let handle = std::thread::spawn(move || {
+                let mut startup = OwnedTaskStartupGuard::new(task_startup);
+                run_source(
+                    ingress_uri,
+                    edge,
+                    source_telemetry,
+                    src_log,
+                    &mut startup,
+                );
+            });
+            source_tasks.push(OwnedSourceTask {
+                name: "socket-ingress",
+                handle,
+                startup,
+                must_stay_live: true,
             });
         }
-    } else if custom_source.is_some() {
-        warn!(log, "custom source ignored: no in-process ingress edge");
+    } else if custom_source.is_some() || config.dataset_source.is_some() {
+        warn!(log, "in-process source ignored: no in-process ingress edge");
     }
 
     // ── Resource sampler thread ───────────────────────────────────────────────
@@ -471,17 +807,18 @@ pub fn run_agent(
     // `sysinfo`'s Mach refresh path on macOS is a known source of
     // periodic multi-millisecond jitter that propagates into the master's
     // event-handling threads.
-    if config.resource_sample_interval_ms > 0 {
-        telemetry::resources::spawn(
+    let mut resource_sampler = if config.resource_sample_interval_ms > 0 {
+        Some(telemetry::resources::spawn(
             telemetry.clone(),
             col_running.clone(),
             test_start_instant,
             config.resource_sample_interval_ms,
             log.with_component("master/resources"),
-        );
+        ))
     } else {
         info!(log, "resource sampler disabled (interval=0)");
-    }
+        None
+    };
 
     // ── libzmq PUSH-init warm-up ──────────────────────────────────────────────
     // The first PUSH socket allocation in a libzmq-using process pays a
@@ -500,12 +837,13 @@ pub fn run_agent(
     // here (where it does not contaminate cold-start measurement) and
     // leaves every subsequent PUSH socket creation in the process at its
     // steady-state cost (~25 µs).
-    {
+    // Only warm libzmq if this run actually has any ZMQ edge or socket ingress.
+    let any_zmq = !inproc_ingress || !inproc_edges;
+    if any_zmq {
         let warm_ctx = zmq::Context::new();
-        let _warm_push = warm_ctx.socket(zmq::PUSH)
+        let _warm_push = warm_ctx
+            .socket(zmq::PUSH)
             .expect("warm-up PUSH socket creation failed");
-        // _warm_push and warm_ctx drop at end of scope. The process-wide
-        // one-shot init they triggered persists.
     }
 
     // ── Stage registry (M2: the stage set is mutable at runtime) ──────────────
@@ -528,6 +866,14 @@ pub fn run_agent(
             stage:         stage.clone(),
             in_edge:       input_edges.get(&stage.name).cloned().unwrap_or(EdgeInSrc::None),
             out_edges:     output_edges.get(&stage.name).cloned().unwrap_or_default(),
+            output_targets: {
+                let mut targets: Vec<String> = config.succs(&stage.name)
+                    .into_iter().map(str::to_string).collect();
+                if targets.is_empty() && !stage.outputs.is_empty() {
+                    targets.resize(stage.outputs.len(), "collector".to_string());
+                }
+                targets
+            },
             ctrl_port:     dispatcher.ctrl_port,
             credit_window: dispatcher.credit_window,
             // The EOS barrier's `expected_in`: a fan-in stage only finishes
@@ -535,6 +881,8 @@ pub fn run_agent(
             // stage has in-degree 0 in the DAG but receives one marker from the
             // source, hence the max(1) applied when the barrier is built.
             expected_in:   config.in_degree(&stage.name).max(1),
+            generation:    0,
+            prepared_chain: None,
         });
     }
 
@@ -548,78 +896,164 @@ pub fn run_agent(
 
     let deployer = Arc::new(morph::Deployer::new(
         engine.clone(),
+        engine_settings.clone(),
         telemetry.clone(),
         test_start_instant,
         config.compile_mode.clone(),
         config.event_format.clone(),
+        fuse_impl,
         log.clone(),
         config.clone(),
         templates.clone(),
         timings.clone(),
+        physical_transfers.clone(),
+        morph::DEFAULT_TRANSITION_TIMEOUT,
     ));
 
     for stage in config.pipeline.iter() {
         let dep = templates.get(&stage.name).cloned().expect("template per stage");
         // 0: no warm-up floor at boot — `min_replicas` and the queue-depth
         // signal drive the initial ramp exactly as they always have.
-        deployer.spawn_stage(dep, 0);
+        let _ = deployer.spawn_stage(dep, 0);
     }
+
+    let startup_timeout = Duration::from_secs(30);
+    let startup_ready = match wait_owned_task_readiness(
+        "collector",
+        &collector_startup,
+        &collector_handle,
+        startup_timeout,
+    ) {
+        Ok(()) => true,
+        Err(reason) => {
+            error!(log, "collector readiness failed", reason = reason.as_str());
+            crate::telemetry::fail_run(
+                &telemetry,
+                "collector",
+                "startup.readiness",
+                reason,
+            );
+            false
+        }
+    };
+    let startup_ready = if startup_ready {
+    match deployer.wait_initial_readiness(startup_timeout) {
+        Ok(()) => true,
+        Err(reason) => {
+            error!(log, "agent readiness failed", reason = reason.as_str());
+            crate::telemetry::fail_run(
+                &telemetry,
+                "runtime",
+                "startup.readiness",
+                reason,
+            );
+            false
+        }
+    }
+    } else {
+        false
+    };
+    let startup_ready = if startup_ready {
+        match wait_source_readiness(&source_tasks, startup_timeout) {
+            Ok(()) => true,
+            Err(reason) => {
+                error!(log, "owned source readiness failed", reason = reason.as_str());
+                crate::telemetry::fail_run(
+                    &telemetry,
+                    "source",
+                    "startup.readiness",
+                    reason,
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
 
     // ── Morph channel ─────────────────────────────────────────────────────────
     // Mechanism and policy are separated here: everything downstream of this
     // channel is the actuator, everything upstream is a policy that decides
     // WHEN. Today the only producer is the deterministic YAML schedule.
-    let (morph_tx, morph_rx) = std::sync::mpsc::channel::<morph::MorphRequest>();
+    let (morph_tx, morph_rx) = std::sync::mpsc::channel::<morph::MorphCommand>();
     let morph_in_flight = deployer.morph_in_flight();
-    {
+    let actuator_handle = {
         let dep_c = deployer.clone();
-        std::thread::spawn(move || morph::run_actuator(morph_rx, dep_c));
-    }
-    // Exactly one policy may drive that channel. A scripted schedule exists to
-    // put morphs at KNOWN instants so switch cost and break-even are
-    // measurable; a controller forming its own opinion destroys that, and the
-    // two racing would produce a run whose morph history means nothing. Refuse
-    // at boot rather than silently letting one win.
+        std::thread::spawn(move || morph::run_actuator(morph_rx, dep_c))
+    };
     let controller_cfg = controller::ControllerCfg::from_spec(
         config.controller.as_ref().unwrap_or(&Default::default()),
     );
-    if controller_cfg.enabled && !config.morphs.is_empty() {
-        error!(log, "`controller: {enabled: true}` and a non-empty `morphs:` block are \
-                     mutually exclusive — a scripted schedule exists to place morphs at \
-                     known instants, which is exactly what a controller deciding for \
-                     itself would destroy. Remove one.");
-        std::process::exit(1);
+    if startup_ready {
+        let topology_owner = if !config.morphs.is_empty() {
+            Some("the `morphs:` schedule")
+        } else if controller_cfg.enabled {
+            Some("the cost-model `controller:`")
+        } else {
+            None
+        };
+        if let Some(h) = control::spawn(
+            &log.run_dir,
+            morph_tx.clone(),
+            deployer.clone(),
+            config.intents.clone(),
+            intent_state.clone(),
+            control::TopologyAccess {
+                live_stats: live_stats.clone(),
+                total_pool: total_max,
+                owner: topology_owner,
+            },
+            log.with_component("master/control"),
+        ) {
+            bg_handles.push(h);
+        }
     }
 
-    if !config.morphs.is_empty() {
+    if startup_ready && !config.morphs.is_empty() {
         let specs = config.morphs.clone();
         let sched_log = log.with_component("morph/schedule");
-        std::thread::spawn(move || {
-            morph::run_schedule(specs, morph_tx, test_start_instant, sched_log);
-        });
-    } else if controller_cfg.enabled {
-        let dep_c  = deployer.clone();
+        let dep_c = deployer.clone();
+        let tx_c = morph_tx.clone();
+        bg_handles.push(std::thread::spawn(move || {
+            morph::run_schedule(specs, tx_c, dep_c, test_start_instant, sched_log);
+        }));
+    } else if startup_ready && controller_cfg.enabled {
+        let dep_c = deployer.clone();
         let live_c = live_stats.clone();
         let ctl_log = log.with_component("morph/controller");
-        std::thread::spawn(move || {
+        let tx_c = morph_tx.clone();
+        bg_handles.push(std::thread::spawn(move || {
             controller::run_controller(
-                controller_cfg, dep_c, live_c, morph_tx, total_max,
-                test_start_instant, ctl_log,
+                controller_cfg, dep_c, live_c, tx_c, total_max, test_start_instant, ctl_log,
             );
-        });
+        }));
     }
+    drop(morph_tx);
 
-    info!(log, "running", stages = deployer.live_stage_names().join(","));
+    if startup_ready {
+        info!(log, "running", stages = deployer.live_stage_names().join(","));
+        pipeline_ready_gate.store(true, Ordering::Release);
+    }
 
     // Signal readiness to any orchestrator (e.g. the `epico` CLI when it
     // is also launching loadgen). Written *after* autoscalers are live and
     // dispatchers have been spawned, so a waiting client is guaranteed that
     // the first dispatcher will accept connections immediately.
+    if startup_ready {
     if let Some(ref rf) = args.ready_file {
         match std::fs::File::create(rf) {
             Ok(_)  => info!(log, "ready file written", path = rf.display()),
-            Err(e) => error!(log, "ready file write failed", path = rf.display(), err = e),
+            Err(e) => {
+                error!(log, "ready file write failed", path = rf.display(), err = e);
+                crate::telemetry::fail_run(
+                    &telemetry,
+                    "runtime",
+                    "startup.ready_file",
+                    format!("failed to create {}: {e}", rf.display()),
+                );
+            }
         }
+    }
     }
 
     // ── Supervisor loop ───────────────────────────────────────────────────────
@@ -628,8 +1062,76 @@ pub fn run_agent(
     // retired before its replacement is deployed. Consulting `morph_in_flight`
     // is what keeps a transition from being mistaken for a crash.
     while !supervisor::SHUTDOWN.load(Ordering::Relaxed) {
+        let failed_stages = deployer.unexpectedly_finished_stages();
+        if !morph_in_flight.load(Ordering::Relaxed) && !failed_stages.is_empty() {
+            let names = failed_stages.join(",");
+            error!(log, "autoscaler thread exited unexpectedly", stages = names.as_str());
+            crate::telemetry::fail_run(
+                &telemetry,
+                "runtime",
+                "supervision.autoscaler",
+                format!("autoscaler thread(s) exited unexpectedly: {names}"),
+            );
+            break;
+        }
+        let failed_dispatchers = supervisor::failed_dispatchers();
+        if !failed_dispatchers.is_empty() {
+            let detail = failed_dispatchers.join(", ");
+            error!(log, "dispatcher child exited unexpectedly", detail = detail.as_str());
+            crate::telemetry::fail_run(
+                &telemetry,
+                "runtime",
+                "supervision.dispatcher",
+                format!("dispatcher child exit: {detail}"),
+            );
+            break;
+        }
+        let failed_sources = source_tasks
+            .iter()
+            .filter(|task| {
+                owned_task_exit_is_unexpected(
+                    task.startup.load(Ordering::Acquire),
+                    task.handle.is_finished(),
+                    task.must_stay_live,
+                    false,
+                )
+            })
+            .map(|task| task.name)
+            .collect::<Vec<_>>();
+        if !failed_sources.is_empty() {
+            let detail = failed_sources.join(",");
+            error!(log, "owned source task exited unexpectedly", tasks = detail.as_str());
+            crate::telemetry::fail_run(
+                &telemetry,
+                "source",
+                "supervision.source",
+                format!("owned source task failure: {detail}"),
+            );
+            break;
+        }
+        if owned_task_exit_is_unexpected(
+            collector_startup.load(Ordering::Acquire),
+            collector_handle.is_finished(),
+            true,
+            false,
+        ) {
+            error!(log, "collector task exited unexpectedly");
+            crate::telemetry::fail_run(
+                &telemetry,
+                "collector",
+                "supervision.collector",
+                "collector task exited unexpectedly",
+            );
+            break;
+        }
         if !morph_in_flight.load(Ordering::Relaxed) && deployer.all_stages_finished() {
             error!(log, "all autoscaler threads exited unexpectedly");
+            crate::telemetry::fail_run(
+                &telemetry,
+                "runtime",
+                "supervision",
+                "all autoscaler threads exited unexpectedly",
+            );
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
@@ -637,10 +1139,53 @@ pub fn run_agent(
 
     // ── Shutdown ──────────────────────────────────────────────────────────────
     info!(log, "shutting down");
+
+    let mut source_joined = true;
+    for task in source_tasks {
+        if task.handle.join().is_err() {
+            source_joined = false;
+            crate::telemetry::fail_run(
+                &telemetry,
+                "source",
+                "join",
+                format!("owned source task {:?} panicked", task.name),
+            );
+        }
+    }
+
+    // Join background policy/control/intent threads BEFORE retiring stages so
+    // the actuator cannot race with `deployer.shutdown_all()`.
+    for h in bg_handles {
+        let _ = h.join();
+    }
+    let _ = actuator_handle.join();
+
+    let stages_joined = deployer.shutdown_all(Duration::from_secs(5));
+    if !stages_joined {
+        crate::telemetry::fail_run(
+            &telemetry,
+            "runtime",
+            "shutdown",
+            "one or more stage control threads did not join",
+        );
+    }
+
+    // Keep the collector alive until admission has stopped and all stage work
+    // has either drained or produced a named failure.
     col_running.store(false, Ordering::Relaxed);
 
-    // Give collector a moment to drain any last events
-    std::thread::sleep(Duration::from_millis(500));
+    let resource_sampler_joined = resource_sampler
+        .as_mut()
+        .is_none_or(|sampler| sampler.shutdown().is_ok());
+    if !resource_sampler_joined {
+        error!(log, "resource sampler thread panicked during shutdown");
+        crate::telemetry::fail_run(
+            &telemetry,
+            "resources",
+            "join",
+            "resource sampler thread panicked",
+        );
+    }
 
     supervisor::kill_children(&log);
 
@@ -648,8 +1193,10 @@ pub fn run_agent(
     // the shared telemetry once, on exit — the summary must not be built
     // before that merge. Join is bounded: with col_running now false the
     // collector exits within one recv timeout (200 ms).
-    if collector_handle.join().is_err() {
+    let collector_joined = collector_handle.join().is_ok();
+    if !collector_joined {
         error!(log, "collector thread panicked; summary will be incomplete");
+        crate::telemetry::fail_run(&telemetry, "collector", "join", "collector thread panicked");
     }
 
     // ── Build and write summary ───────────────────────────────────────────────
@@ -686,6 +1233,10 @@ pub fn run_agent(
                 "batch_events":  batch,
                 "min_replicas":  st.slo.min_replicas,
                 "max_replicas":  st.slo.max_replicas,
+                "queue_up_events": st.slo.queue_up.unwrap_or(50.0),
+                "queue_down_events": st.slo.queue_down.unwrap_or(0.0),
+                "cooldown_up_ms": st.slo.cooldown_up_s.unwrap_or(0.1) * 1000.0,
+                "cooldown_down_ms": st.slo.cooldown_down_s.unwrap_or(5.0) * 1000.0,
                 "push_uri":      transport,
             }));
         }
@@ -696,13 +1247,109 @@ pub fn run_agent(
                 serde_json::Value::Null
             },
             "stages": stages,
+            "transport": {
+                "edge_impl": config.edge_impl,
+                "mpmc_edge_capacity_events": config.edge_cap,
+                "spsc_per_ring_capacity_events": config.spsc_ring_cap,
+            },
+            "regulator": {
+                "name": "queue_threshold_v2_backpressure_guard",
+                "sampling": "adaptive_1_to_20_ms_control_tick; 50_ms_summary_series",
+                "input": "stage input queue depth in waiting events",
+                "hysteresis": "elapsed-time queue_up/queue_down cooldown votes",
+                "scale_to_zero_activation": "input queue depth greater than zero",
+                "output_guard": "suppress scale-up while an observable in-process output is full",
+                "external_output_pressure": "unavailable; queue-threshold fallback",
+                "structural_reset": "new physical autoscaler starts with empty vote state",
+            },
+            "guest_budgets": {
+                "initialization_ms": config.init_budget_ms,
+                "event_call_ms": config.event_budget_ms,
+                "epoch_tick_ms": config.epoch_tick_ms,
+            },
+            "compile": {
+                "requested": config.compile_mode,
+                "effective": effective_compile_mode(&config.compile_mode),
+                "aot_fallback_allowed": false,
+                "engine_settings": engine_settings,
+            },
+            "dispatch": {
+                "requested": if std::env::var("EPICO_DYNAMIC_DISPATCH")
+                    .is_ok_and(|value| value == "1")
+                {
+                    "all_dynamic"
+                } else {
+                    "typed_preferred"
+                },
+                "unfused_effective": if std::env::var("EPICO_DYNAMIC_DISPATCH")
+                    .is_ok_and(|value| value == "1")
+                {
+                    "dynamic"
+                } else {
+                    "generated_typed_when_registered"
+                },
+                "fused_effective": match fuse_impl {
+                    crate::config::FuseImpl::Chain => "dynamic_component_chain",
+                    crate::config::FuseImpl::Composed => "composed_component",
+                },
+                "benchmark_metadata": "host_owned",
+            },
         })
     };
 
-    let summary = build_summary(&log, telemetry, test_start, test_duration, &stage_names, run_config);
-    if let Err(e) = log.finalize(&summary) {
-        error!(log, "failed to write summary", err = e);
+    if engine_runtime.shutdown().is_err() {
+        error!(log, "epoch ticker thread panicked during shutdown");
+        crate::telemetry::fail_run(
+            &telemetry,
+            "runtime",
+            "epoch_ticker_join",
+            "epoch ticker thread panicked",
+        );
     }
+    if let Ok(mut tel) = telemetry.lock() {
+        tel.physical_transfers = physical_transfers.snapshot();
+    }
+    let has_failures = telemetry
+        .lock()
+        .map(|telemetry| !telemetry.failures.is_empty())
+        .unwrap_or(true);
+    let outcome = if terminal_complete.load(Ordering::SeqCst)
+        && source_joined
+        && stages_joined
+        && collector_joined
+        && resource_sampler_joined
+        && !has_failures
+    {
+        "finished"
+    } else if has_failures
+        || !source_joined
+        || !stages_joined
+        || !collector_joined
+        || !resource_sampler_joined
+    {
+        "failed"
+    } else {
+        "cancelled"
+    };
+    if let (Some(spec), Some(state)) = (config.intents.as_ref(), intent_state.as_ref()) {
+        if let Ok(mut tel) = telemetry.lock() {
+            tel.intents = Some(serde_json::json!({ "spec": spec, "history": state.history() }));
+        }
+    }
+    let summary = build_summary(
+        &log,
+        telemetry,
+        test_start,
+        test_duration,
+        &stage_names,
+        run_config,
+        outcome,
+        terminal_complete.load(Ordering::SeqCst),
+    );
+    let finalized = if let Err(e) = log.finalize(summary) {
+        error!(log, "failed to write summary", err = e);
+        false
+    } else { true };
 
     // ── Write flamegraph if profiler was enabled ──────────────────────────────
     #[cfg(feature = "profile")]
@@ -723,6 +1370,10 @@ pub fn run_agent(
             }
             Err(e) => error!(log, "pprof report build failed", err = e),
         }
+    }
+
+    if outcome != "finished" || !finalized {
+        std::process::exit(if outcome == "cancelled" { 130 } else { 1 });
     }
 }
 
@@ -790,6 +1441,23 @@ pub type SourceFactory = Box<dyn FnMut() -> Box<dyn EventSource> + Send>;
 /// accounting). Side-effects only — the runtime keeps doing the telemetry.
 pub trait EventSink: Send {
     fn consume(&mut self, event: &[u8]);
+
+    /// Fallible lifecycle hook. Existing sinks can keep implementing
+    /// `consume`; I/O-backed sinks should override this so rejection is
+    /// reflected in the summary and process status.
+    fn try_consume(&mut self, event: &[u8]) -> anyhow::Result<()> {
+        self.consume(event);
+        Ok(())
+    }
+
+    /// Finalize the sink after admission has stopped and the collector loop
+    /// has drained. Exactness-checking and buffered/I/O sinks should report
+    /// missing identities or flush failures here so they affect the recorded
+    /// lifecycle and process status. The default keeps existing sinks source
+    /// compatible.
+    fn finish(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Drive a native [`EventSource`] across `threads` replicas on the shared
@@ -797,20 +1465,56 @@ pub trait EventSink: Send {
 /// marker once all replicas drain so the collector finalizes the run exactly as
 /// for any source. Each replica gets its own instance from the factory and is
 /// told its `(index, total)` via [`EventSource::set_partition`].
-fn run_source_native(out_edge: Edge, mut factory: SourceFactory, threads: usize, log: Logger) {
+fn run_source_native(
+    out_src: EdgeOutSrc,
+    mut factory: SourceFactory,
+    threads: usize,
+    pipeline_ready: Arc<AtomicBool>,
+    telemetry: Arc<Mutex<RunTelemetry>>,
+    log: Logger,
+    startup: &mut OwnedTaskStartupGuard,
+) {
     let k = threads.max(1);
-    let deadline = source_deadline();
+    let mut txs = Vec::with_capacity(k);
+    for i in 0..k {
+        match out_src.try_for_replica(i, 0) {
+            Ok(Some(tx)) => txs.push(tx),
+            Ok(None) => {
+                startup.mark_failed();
+                crate::telemetry::fail_run(
+                    &telemetry,
+                    "source",
+                    "native.edge",
+                    "native source received an empty ingress edge".to_string(),
+                );
+                return;
+            }
+            Err(e) => {
+                startup.mark_failed();
+                crate::telemetry::fail_run(&telemetry, "source", "native.edge_ownership", e.to_string());
+                return;
+            }
+        }
+    }
     info!(log, "source driver started (native, in-process)",
           threads = k,
-          seconds = deadline.map(|_| std::env::var("EPICO_SOURCE_SECONDS")
-            .unwrap_or_default()).unwrap_or_else(|| "∞".into()));
+          transport = txs[0].transport_name(),
+          seconds = std::env::var("EPICO_SOURCE_SECONDS").unwrap_or_else(|_| "∞".into()));
+    startup.mark_ready();
+
+    while !pipeline_ready.load(Ordering::Acquire) {
+        if supervisor::SHUTDOWN.load(Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(Duration::from_micros(250));
+    }
+    let deadline = source_deadline();
 
     let total = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut handles = Vec::with_capacity(k);
-    for i in 0..k {
+    for (i, tx) in txs.into_iter().enumerate() {
         let mut source = factory();
         source.set_partition(i, k);
-        let edge = out_edge.clone();
         let total = total.clone();
         handles.push(std::thread::spawn(move || {
             let mut n: u64 = 0;
@@ -819,7 +1523,7 @@ fn run_source_native(out_edge: Edge, mut factory: SourceFactory, threads: usize,
                 if let Some(dl) = deadline { if std::time::Instant::now() >= dl { break; } }
                 match source.next_event() {
                     Some(bytes) => {
-                        if !edge.push(Bytes::from(bytes), &supervisor::SHUTDOWN) { break; }
+                        if !tx.push(Bytes::from(bytes), &supervisor::SHUTDOWN) { break; }
                         n += 1;
                     }
                     None => break,
@@ -828,16 +1532,31 @@ fn run_source_native(out_edge: Edge, mut factory: SourceFactory, threads: usize,
             total.fetch_add(n, Ordering::Relaxed);
         }));
     }
-    for h in handles { let _ = h.join(); }
+    let mut joined = true;
+    for handle in handles {
+        if handle.join().is_err() {
+            joined = false;
+        }
+    }
+    if !joined {
+        startup.mark_failed();
+        crate::telemetry::fail_run(
+            &telemetry,
+            "source",
+            "native.join",
+            "one or more native source partitions panicked",
+        );
+        return;
+    }
 
     let n = total.load(Ordering::Relaxed);
-    let eos = serde_json::to_vec(&serde_json::json!({
-        "__epico_eos":     true,
-        "loadgen_sent":    n,
-        "expected_count":  n,
-        "loadgen_done_ts": wall_now(),
-    })).unwrap_or_default();
-    let _ = out_edge.push(Bytes::from(eos), &supervisor::SHUTDOWN);
+    if let Ok(mut telemetry) = telemetry.lock() {
+        telemetry.source_admitted = telemetry.source_admitted.saturating_add(n);
+    }
+    let eos = crate::eos::make_marker(n, n, wall_now());
+    if let Ok(Some(eos_tx)) = out_src.try_for_replica(0, 0) {
+        let _ = eos_tx.push(eos, &supervisor::SHUTDOWN);
+    }
     info!(log, "source driver done", count = n, threads = k);
 }
 
@@ -853,38 +1572,92 @@ fn run_source_native(out_edge: Edge, mut factory: SourceFactory, threads: usize,
 /// throughput flat, util still low), the next step is a pre-serialized event
 /// pool or sharding the source — but per-event serde is typically well above the
 /// stage ceiling, so the workers should bind first.
-fn run_source_gen(out_edge: Edge, count: u64, sensors: usize, threads: usize, binary: bool, log: Logger) {
+#[allow(clippy::too_many_arguments)]
+fn run_source_gen(
+    out_src: EdgeOutSrc,
+    count: u64,
+    sensors: usize,
+    threads: usize,
+    binary: bool,
+    pipeline_ready: Arc<AtomicBool>,
+    telemetry: Arc<Mutex<RunTelemetry>>,
+    log: Logger,
+    startup: &mut OwnedTaskStartupGuard,
+) {
     let k = threads.max(1);
-    let deadline = source_deadline();
+    let mut txs = Vec::with_capacity(k);
+    for i in 0..k {
+        match out_src.try_for_replica(i, 0) {
+            Ok(Some(tx)) => txs.push(tx),
+            Ok(None) => {
+                startup.mark_failed();
+                crate::telemetry::fail_run(
+                    &telemetry,
+                    "source",
+                    "generated.edge",
+                    "generated source received an empty ingress edge".to_string(),
+                );
+                return;
+            }
+            Err(e) => {
+                startup.mark_failed();
+                crate::telemetry::fail_run(&telemetry, "source", "generated.edge_ownership", e.to_string());
+                return;
+            }
+        }
+    }
     info!(log, "source generating (in-process, no socket)",
           count = count,
           sensors = sensors.max(1),
           threads = k,
+          transport = txs[0].transport_name(),
           format = if binary { "binary" } else { "json" },
-          seconds = deadline.map(|_| std::env::var("EPICO_SOURCE_SECONDS")
-            .unwrap_or_default()).unwrap_or_else(|| "∞".into()));
+          seconds = std::env::var("EPICO_SOURCE_SECONDS").unwrap_or_else(|_| "∞".into()));
+    startup.mark_ready();
+
+    while !pipeline_ready.load(Ordering::Acquire) {
+        if supervisor::SHUTDOWN.load(Ordering::Relaxed) {
+            return;
+        }
+        std::thread::sleep(Duration::from_micros(250));
+    }
+    let deadline = source_deadline();
 
     let total = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut handles = Vec::with_capacity(k);
-    for i in 0..k {
-        let edge  = out_edge.clone();
+    for (i, tx) in txs.into_iter().enumerate() {
         let total = total.clone();
         handles.push(std::thread::spawn(move || {
-            let n = gen_partition(&edge, count, sensors, i, k, binary, deadline);
+            let n = gen_partition(&tx, count, sensors, i, k, binary, deadline);
             total.fetch_add(n, Ordering::Relaxed);
         }));
     }
-    for h in handles { let _ = h.join(); }
+    let mut joined = true;
+    for handle in handles {
+        if handle.join().is_err() {
+            joined = false;
+        }
+    }
+    if !joined {
+        startup.mark_failed();
+        crate::telemetry::fail_run(
+            &telemetry,
+            "source",
+            "generated.join",
+            "one or more generated source partitions panicked",
+        );
+        return;
+    }
     let sent = total.load(Ordering::Relaxed);
+    if let Ok(mut telemetry) = telemetry.lock() {
+        telemetry.source_admitted = telemetry.source_admitted.saturating_add(sent);
+    }
 
     // EOS marker — same shape the collector keys on to finalize the run.
-    let eos = serde_json::to_vec(&serde_json::json!({
-        "__epico_eos":     true,
-        "loadgen_sent":    sent,
-        "expected_count":  sent,
-        "loadgen_done_ts": wall_now(),
-    })).unwrap_or_default();
-    let _ = out_edge.push(Bytes::from(eos), &supervisor::SHUTDOWN);
+    let eos = crate::eos::make_marker(sent, sent, wall_now());
+    if let Ok(Some(eos_tx)) = out_src.try_for_replica(0, 0) {
+        let _ = eos_tx.push(eos, &supervisor::SHUTDOWN);
+    }
     info!(log, "source done (generated)", count = sent, threads = k);
 }
 
@@ -904,7 +1677,7 @@ fn source_deadline() -> Option<std::time::Instant> {
 /// `stride` (sequence numbers `index, index+stride, index+2*stride, …` below
 /// `count`) and pushes them into the shared ingress Edge. No EOS — the
 /// coordinator emits one after all replicas join. Returns the count pushed.
-fn gen_partition(out_edge: &Edge, count: u64, sensors: usize, index: usize, stride: usize,
+fn gen_partition(out_edge: & crate::spsc::EdgeOut, count: u64, sensors: usize, index: usize, stride: usize,
                  binary: bool, deadline: Option<std::time::Instant>) -> u64 {
     // (type_name, unit, base_value) — mirrors the loadgen's sensor table.
     const TYPES: &[(&str, &str, f64)] = &[
@@ -952,6 +1725,7 @@ fn gen_partition(out_edge: &Edge, count: u64, sensors: usize, index: usize, stri
                 .f64_field("value", value)
                 .bool_field("is_anomaly", is_anomaly)
                 .finish()
+                .expect("built-in source event must fit the Epico wire limits")
         } else {
             serde_json::to_vec(&serde_json::json!({
                 "bench_ts":      now_wall,
@@ -980,17 +1754,34 @@ pub fn wall_now() -> f64 {
         .as_secs_f64()
 }
 
+/// Admission accounting is data-plane accounting. A valid EOS and any frame
+/// in the reserved-but-malformed control namespace are forwarded so the stage
+/// can complete or fail them respectively, but neither is a source event.
+fn source_frame_is_data(bytes: &[u8]) -> bool {
+    matches!(crate::eos::classify(bytes), Ok(None))
+}
+
 /// Single-owner ingress pump (the "source"). Binds a PULL where the external
 /// producer pushes (loadgen now, an upstream node's egress later) and forwards
 /// each event into the first stage's in-process Edge. There is no credit
 /// protocol: the Edge's bounded capacity is the flow control, and when it fills
 /// this loop blocks on `push`, which stops draining the socket and backpressures
 /// the producer. On one host this is the only socket left in the data path.
-fn run_source(ingress_uri: String, out_edge: Edge, log: Logger) {
+fn run_source(
+    ingress_uri: String,
+    out_edge: Edge,
+    telemetry: Arc<Mutex<RunTelemetry>>,
+    log: Logger,
+    startup: &mut OwnedTaskStartupGuard,
+) {
     let ctx  = zmq::Context::new();
     let pull = match ctx.socket(zmq::PULL) {
         Ok(s)  => s,
-        Err(e) => { error!(log, "source socket failed", err = e); return; }
+        Err(e) => {
+            error!(log, "source socket failed", err = e);
+            crate::telemetry::fail_run(&telemetry, "source", "startup.socket", e.to_string());
+            return;
+        }
     };
     // Short timeout so the loop can observe shutdown; large recv HWM so the
     // socket can buffer ahead of the Edge without stalling the producer early.
@@ -998,35 +1789,61 @@ fn run_source(ingress_uri: String, out_edge: Edge, log: Logger) {
     pull.set_rcvhwm(100_000).ok();
     if let Err(e) = pull.bind(&ingress_uri) {
         error!(log, "source bind failed", addr = ingress_uri, err = e);
+        crate::telemetry::fail_run(&telemetry, "source", "startup.bind", e.to_string());
         return;
     }
     info!(log, "source bound (in-process ingress)", addr = ingress_uri);
+    startup.mark_ready();
 
+    let mut admitted = 0u64;
     loop {
         if supervisor::SHUTDOWN.load(Ordering::Relaxed) { break; }
         match pull.recv_bytes(0) {
             Ok(b) => {
+                let is_data = source_frame_is_data(&b);
                 // push() blocks under backpressure and returns false only if
                 // shutdown was raised while waiting.
 	                if !out_edge.push(Bytes::from(b), &supervisor::SHUTDOWN) { break; }
+                if is_data {
+                    admitted = admitted.saturating_add(1);
+                }
             }
             Err(zmq::Error::EAGAIN) => continue,
-            Err(_)                  => break,
+            Err(error) => {
+                if !supervisor::SHUTDOWN.load(Ordering::Acquire) {
+                    startup.mark_failed();
+                    crate::telemetry::fail_run(
+                        &telemetry,
+                        "source",
+                        "receive",
+                        error.to_string(),
+                    );
+                }
+                break;
+            }
         }
+    }
+    if let Ok(mut telemetry) = telemetry.lock() {
+        telemetry.source_admitted = telemetry.source_admitted.saturating_add(admitted);
     }
     info!(log, "source stopped");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_collector(
     output_endpoint: &str,
     telemetry: Arc<Mutex<RunTelemetry>>,
-    running:   Arc<AtomicBool>,
-    log:       Logger,
-    test_start: f64,
+    running: Arc<AtomicBool>,
+    log: Logger,
+    _test_start: f64,
+    test_start_instant: std::time::Instant,
     egress_edge: Option<Edge>,
     mut sink: Option<Box<dyn EventSink>>,
     timings: Arc<crate::telemetry::live::TimingRegistry>,
     live_handle: Arc<crate::telemetry::live::LiveStatsHandle>,
+    terminal_stages: Vec<String>,
+    terminal_complete: Arc<AtomicBool>,
+    startup: &mut OwnedTaskStartupGuard,
 ) {
     // The output endpoint from config is what workers connect to as PUSH.
     // We bind a PULL socket at the same address to receive those events.
@@ -1050,13 +1867,36 @@ fn run_collector(
         let ctx  = zmq::Context::new();
         let pull = match ctx.socket(zmq::PULL) {
             Ok(s) => s,
-            Err(e) => { error!(log, "collector socket failed", err = e); return; }
+            Err(e) => {
+                error!(log, "collector socket failed", err = e);
+                crate::telemetry::fail_run(
+                    &telemetry,
+                    "collector",
+                    "startup.socket",
+                    e.to_string(),
+                );
+                return;
+            }
         };
-        pull.set_rcvtimeo(200).ok();
-        pull.set_rcvhwm(100_000).ok();
+        if let Err(error) = pull.set_rcvtimeo(200).and_then(|_| pull.set_rcvhwm(100_000)) {
+            error!(log, "collector socket configuration failed", err = error);
+            crate::telemetry::fail_run(
+                &telemetry,
+                "collector",
+                "startup.socket_options",
+                error.to_string(),
+            );
+            return;
+        }
 
         if let Err(e) = pull.bind(&bind_addr) {
             error!(log, "collector bind failed", addr = bind_addr, err = e);
+            crate::telemetry::fail_run(
+                &telemetry,
+                "collector",
+                "startup.bind",
+                e.to_string(),
+            );
             return;
         }
 
@@ -1067,29 +1907,36 @@ fn run_collector(
         // can SUB to it without competing with the master for the PULL socket.
         let pub_addr = derive_pub_addr(&bind_addr);
         let pub_socket = match ctx.socket(zmq::PUB) {
-            Ok(s) => s,
+            Ok(s) => Some(s),
             Err(e) => {
-                error!(log, "collector pub socket failed", err = e);
-                return;
+                warn!(log, "collector pub socket failed (continuing without tee)", err = e);
+                None
             }
         };
         // Don't block the collector if no subscriber is keeping up. Drop
         // events instead — telemetry is the primary purpose; the tee is a
         // best-effort copy.
-        pub_socket.set_sndhwm(1000).ok();
-        pub_socket.set_sndtimeo(0).ok();
-        if let Err(e) = pub_socket.bind(&pub_addr) {
-            warn!(log, "collector pub bind failed (continuing without tee)",
-                  addr = pub_addr,
-                  err = e);
-        } else {
-            info!(log, "collector pub bound", addr = pub_addr);
-        }
-        (Some(pull), Some(pub_socket))
+        let pub_socket = pub_socket.and_then(|socket| {
+            if let Err(error) = socket
+                .set_sndhwm(1000)
+                .and_then(|_| socket.set_sndtimeo(0))
+                .and_then(|_| socket.bind(&pub_addr))
+            {
+                warn!(log, "collector pub setup failed (continuing without tee)",
+                      addr = pub_addr,
+                      err = error);
+                None
+            } else {
+                info!(log, "collector pub bound", addr = pub_addr);
+                Some(socket)
+            }
+        });
+        (Some(pull), pub_socket)
     };
 
     let mut recv_count: u64 = 0;
-    let mut eos_received = false;
+    let mut sink_accepted: u64 = 0;
+    let mut terminal_quorum = crate::eos::TerminalEosQuorum::new(terminal_stages, 0);
 
     // Collector-owned stats: accumulated lock-free per event, merged into the
     // shared telemetry once at loop exit (see telemetry::collector docs).
@@ -1098,29 +1945,62 @@ fn run_collector(
     // is the sole writer — but published continuously rather than at exit,
     // because its consumer is a controller running inside the same run.
     let mut live = crate::telemetry::live::LiveCollector::new(timings, live_handle);
+    let mut raw_capture = match crate::telemetry::raw::RawCapture::from_env(&log.run_dir) {
+        Ok(capture) => capture,
+        Err(error) => {
+            crate::telemetry::fail_run(
+                &telemetry,
+                "collector",
+                "raw_capture_open",
+                error.to_string(),
+            );
+            stats.merge_into(&telemetry, &log);
+            return;
+        }
+    };
+    if let Some(capture) = raw_capture.as_ref() {
+        if let Ok(mut tel) = telemetry.lock() {
+            tel.raw_capture_path = Some(capture.path.to_string_lossy().into_owned());
+            tel.raw_capture_queue_capacity = Some(capture.queue_capacity);
+            tel.raw_capture_max_bytes = Some(capture.max_bytes);
+        }
+        info!(log, "raw telemetry capture enabled",
+              path = capture.path.display(),
+              queue_capacity = capture.queue_capacity,
+              max_bytes = capture.max_bytes);
+    }
 
-    while running.load(Ordering::Relaxed) {
+    startup.mark_ready();
+
+    while running.load(Ordering::Acquire) {
         let bytes = match &egress_edge {
             Some(edge) => match edge.try_pop() {
                 Some(b) => b,
-                None    => {
-                    // Idle: close any bucket whose second has elapsed. Without
-                    // this a quiet pipeline would publish nothing and a
-                    // controller would keep reading the last busy second — the
-                    // exact condition under which it must NOT act.
-                    live.seal_if_due(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() - test_start);
+                None => {
+                    live.seal_if_due(test_start_instant.elapsed().as_secs_f64());
                     std::thread::sleep(Duration::from_micros(200));
                     continue;
                 }
             },
             None => match pull.as_ref().unwrap().recv_bytes(0) {
-                Ok(b)                   => Bytes::from(b),
-                // A blocking recv parks here, so on the socket path buckets are
-                // sealed only when traffic resumes. Consumers therefore treat
-                // `LiveStats::t_s` as the snapshot's age rather than assuming
-                // it is current.
-                Err(zmq::Error::EAGAIN) => { live.seal_if_due(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() - test_start); continue; }
-                Err(_)                  => continue,
+                Ok(b) => Bytes::from(b),
+                Err(zmq::Error::EAGAIN) => {
+                    live.seal_if_due(test_start_instant.elapsed().as_secs_f64());
+                    continue;
+                }
+                Err(error) => {
+                    if running.load(Ordering::Acquire)
+                        && !supervisor::SHUTDOWN.load(Ordering::Acquire)
+                    {
+                        crate::telemetry::fail_run(
+                            &telemetry,
+                            "collector",
+                            "receive",
+                            error.to_string(),
+                        );
+                    }
+                    break;
+                }
             },
         };
 
@@ -1130,39 +2010,59 @@ fn run_collector(
         }
 
         // ── EOS detection ────────────────────────────────────────────────
-        // The loadgen's `tp` profile emits a marker after the last event;
-        // each stage forwards it unchanged. When we see it here, we know
-        // every event before it has flowed through the entire pipeline, so
-        // we can trigger a clean master shutdown. We do it by setting
+        // The source emits a versioned marker after the last event. Each stage
+        // drains before stamping its logical identity and forwarding it. The
+        // collector completes only after the distinct expected terminal set
+        // for this logical topology generation has arrived. We do it by setting
         // supervisor::SHUTDOWN — the main thread's supervisor loop polls
         // this and falls through to the shutdown/summary path.
         //
-        // A cheap byte-level check before the full JSON parse: every EOS
-        // marker contains the literal "__epico_eos". Skipping the parse
-        // when the bytes don't contain that string avoids serde_json
-        // overhead on every event in the hot path (~15% of collector CPU
-        // per the flamegraph).
-        if !eos_received
-            && bytes.len() < 4096
-            && bytes.windows(EOS_NEEDLE.len()).any(|w| w == EOS_NEEDLE)
-        {
-            if let Ok(ev) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                if ev.get("__epico_eos").and_then(|v| v.as_bool()) == Some(true) {
-                    let loadgen_sent = ev.get("loadgen_sent")
-                        .and_then(|v| v.as_u64()).unwrap_or(0);
-                    let expected = ev.get("expected_count")
-                        .and_then(|v| v.as_u64()).unwrap_or(0);
-                    info!(log, "EOS received at collector",
+        let control = match crate::eos::classify(bytes.as_ref()) {
+            Ok(control) => control,
+            Err(error) => {
+                error!(log, "invalid control frame at collector", err = error);
+                crate::telemetry::fail_run(
+                    &telemetry,
+                    "collector",
+                    "decode.control",
+                    error.to_string(),
+                );
+                break;
+            }
+        };
+        if let Some(metadata) = control {
+            let completion = terminal_quorum.record(&metadata);
+            match completion {
+                crate::eos::TerminalCompletion::Accepted { completed, required, done } => {
+                    info!(log, "terminal EOS received at collector",
+                          terminal = metadata.completed_stage.as_deref().unwrap_or(""),
+                          completed = completed,
+                          required = required,
                           recv_count = recv_count,
-                          loadgen_sent = loadgen_sent,
-                          expected = expected);
-                    eos_received = true;
-                    // Trigger the supervisor loop's shutdown path. The main
-                    // thread will tear down dispatchers, build the summary,
-                    // and exit. We continue the loop to drain anything that
-                    // might be in flight after the EOS (shouldn't happen
-                    // with linear pipelines, but harmless to allow).
-                    supervisor::SHUTDOWN.store(true, Ordering::Relaxed);
+                          loadgen_sent = metadata.loadgen_sent.unwrap_or(0),
+                          expected = metadata.expected_count.unwrap_or(0));
+                    if done {
+                        info!(log, "all terminal stages drained", completed = completed);
+                        terminal_complete.store(true, Ordering::SeqCst);
+                        supervisor::SHUTDOWN.store(true, Ordering::SeqCst);
+                    }
+                }
+                crate::eos::TerminalCompletion::Duplicate { terminal } => {
+                    warn!(log, "duplicate terminal EOS; ignoring", terminal = terminal);
+                }
+                crate::eos::TerminalCompletion::Unknown { terminal } => {
+                    warn!(log, "EOS names unknown terminal; ignoring completion", terminal = terminal);
+                }
+                crate::eos::TerminalCompletion::Stale { terminal, got, expected } => {
+                    warn!(log, "stale terminal EOS; ignoring completion",
+                          terminal = terminal, generation = got, expected_generation = expected);
+                }
+                crate::eos::TerminalCompletion::MissingIdentity => {
+                    warn!(log, "EOS has no completed_stage; ignoring completion");
+                }
+                crate::eos::TerminalCompletion::MissingGeneration { terminal } => {
+                    warn!(log, "EOS has no topology generation; ignoring completion",
+                          terminal = terminal);
                 }
             }
             // Skip telemetry accounting for the EOS marker itself — it
@@ -1173,36 +2073,72 @@ fn run_collector(
         // Native sink logic (option A): user-supplied side-effect per finished
         // event, before host-side e2e accounting.
         if let Some(s) = sink.as_mut() {
-            s.consume(&bytes);
+            if let Err(error) = s.try_consume(&bytes) {
+                crate::telemetry::fail_run(
+                    &telemetry,
+                    "sink",
+                    "consume",
+                    error.to_string(),
+                );
+                break;
+            }
         }
+        sink_accepted = sink_accepted.saturating_add(1);
 
-        let recv_ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64();
+        let recv_ts = epico_logger::wall_now();
+        let mono_t_s = test_start_instant.elapsed().as_secs_f64();
 
-        // Binary envelopes are sniffed by magic and decoded header-only into
-        // the same JSON shape the accounting below already consumes —
-        // strictly cheaper than the JSON parse it replaces (domain fields
-        // are skipped; the collector never reads them). EOS markers stay
-        // JSON end to end and were already handled above.
-        let ev_parsed: Option<serde_json::Value> =
-            if crate::envelope::is_binary(bytes.as_ref()) {
-                crate::envelope::binary_to_telemetry_json(bytes.as_ref())
-            } else {
-                serde_json::from_slice::<serde_json::Value>(&bytes).ok()
-            };
-        if let Some(ev) = ev_parsed {
-            stats.observe(recv_ts, test_start, &ev, bytes.len(), &mut live);
+        let ev_parsed = crate::envelope::decode_telemetry_event(bytes.as_ref());
+        if let Some(capture) = raw_capture.as_mut() {
+            let ev_json = ev_parsed.as_ref().map(|e| {
+                serde_json::json!({
+                    "bench_ts_wall": e.ts_wall,
+                    "bench_seq": e.seq,
+                    "bench_hops": e.hops,
+                })
+            });
+            let record = serde_json::to_vec(&serde_json::json!({
+                "recv_ts_wall": recv_ts,
+                "frame_bytes": bytes.len(),
+                "parseable": ev_parsed.is_some(),
+                "event": ev_json,
+            }))
+            .expect("serializing serde_json::Value cannot fail");
+            if let Err(error) = capture.try_record(record) {
+                crate::telemetry::fail_run(
+                    &telemetry,
+                    "collector",
+                    "raw_capture_enqueue",
+                    error.to_string(),
+                );
+                break;
+            }
         }
+        stats.observe(recv_ts, mono_t_s, ev_parsed, &mut live);
 
         recv_count += 1;
-        //if recv_count % 10_000 == 0 {
-        //    log.info("collector progress", &[("received", &recv_count.to_string())]);
-        //}
     }
 
+    if let Some(sink) = sink.as_mut() {
+        if let Err(error) = sink.finish() {
+            crate::telemetry::fail_run(&telemetry, "sink", "finalize", error);
+        }
+    }
+
+    if let Some(capture) = raw_capture.as_mut() {
+        if let Err(error) = capture.finish() {
+            crate::telemetry::fail_run(
+                &telemetry,
+                "collector",
+                "raw_capture_finalize",
+                error.to_string(),
+            );
+        }
+    }
     stats.merge_into(&telemetry, &log);
+    if let Ok(mut telemetry) = telemetry.lock() {
+        telemetry.sink_accepted = telemetry.sink_accepted.saturating_add(sink_accepted);
+    }
 
     info!(log, "collector stopped", total_received = recv_count);
 }
@@ -1232,43 +2168,36 @@ fn load_config(path: &std::path::Path, log: &Logger) -> Config {
             if let Some(r) = resolve(wasm) { stage.wasm = Some(r); }
         }
         if stage.wasm.is_none() { stage.wasm = Some(default_wasm_path(&stage.name)); }
-        // A fused stage's halves carry their own components; resolve them the
-        // same way so a YAML-declared fusion works from a relative path too.
         for half in stage.fused_from.iter_mut() {
             match half.wasm.as_deref() {
                 Some(w) => { if let Some(r) = resolve(w) { half.wasm = Some(r); } }
-                None    => {
+                None => {
                     let d = default_wasm_path(&half.name);
                     half.wasm = Some(resolve(&d).unwrap_or(d));
                 }
             }
         }
     }
-    // Backfill derived topology (edges / outputs / collector) so everything
-    // downstream can read `config.edges` unconditionally — including
-    // hand-written and pre-DAG runtime.yaml files.
+    for comp in config.fused_components.iter_mut() {
+        if let Some(r) = resolve(&comp.wasm) {
+            comp.wasm = r;
+        }
+    }
     config.normalize_topology();
     config
 }
 
 fn validate_pipeline(config: &Config, log: &Logger) {
-    // Every component a worker will instantiate has to be checked, which for a
-    // fused stage is one per half. The stage itself is registered under its own
-    // name (so the edge checks below resolve); the remaining halves are
-    // registered under a qualified name so they are validated without being
-    // mistaken for edge endpoints.
-    let mut stages: Vec<(String, String)> = Vec::new();
+    let mut stages: Vec<(String, Vec<(String, String)>)> = Vec::new();
     for s in config.pipeline.iter() {
-        let halves = s.halves();
-        for (i, (logical, wasm)) in halves.iter().enumerate() {
-            let key = if i == 0 { s.name.clone() } else { format!("{}::{}", s.name, logical) };
-            stages.push((key, wasm.clone()));
-        }
+        stages.push((s.name.clone(), s.halves()));
     }
-    let edges: Vec<(String, String)> = config.edges.iter()
+    let edges: Vec<(String, String)> = config
+        .edges
+        .iter()
         .map(|e| (e.from.clone(), e.to.clone()))
         .collect();
-    match pipeline_validator::validate_pipeline_components(&stages, &edges) {
+    match epico_engine::validator::validate_pipeline_component_chains(&stages, &edges) {
         Ok(report) => {
             info!(log, "pipeline validated", stages = config.pipeline.len());
             for line in &report { info!(log, "validator", detail = line); }
@@ -1284,9 +2213,6 @@ fn apply_placement_filter(config: &mut Config, log: &Logger) {
     let total = config.pipeline.len();
     config.pipeline.retain(|s| stage_owned_by(s, &config.this_host));
     config.dispatchers.retain(|d| d.placement == config.this_host);
-    // Drop edges whose endpoints aren't both owned here, so the topology
-    // helpers describe the subgraph this agent actually runs. Single-host
-    // today (nothing is dropped); cross-host edges arrive with M5.
     let owned: HashSet<String> = config.pipeline.iter().map(|s| s.name.clone()).collect();
     config.edges.retain(|e| owned.contains(&e.from) && owned.contains(&e.to));
     let kept = config.pipeline.len();
@@ -1298,4 +2224,3 @@ fn apply_placement_filter(config: &mut Config, log: &Logger) {
         std::process::exit(1);
     }
 }
-// Appended placeholder to force view refresh

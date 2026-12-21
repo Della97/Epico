@@ -79,11 +79,6 @@ pub struct PipelineSpec {
     /// First port to allocate for dispatchers. Each dispatcher gets three
     /// consecutive ports starting from this base.
     pub port_base: u16,
-    /// Hostname for TCP endpoints. Defaults to localhost. Historically
-    /// this was the only "where does anything run" setting; superseded by
-    /// per-stage `placement` plus the `nodes` block, but kept for legacy
-    /// old-format YAML compatibility.
-    pub host: String,
     /// Informational. Host stays generic (Path A), so these aren't used
     /// for code generation yet. Kept so we can later switch to Path B
     /// without changing the YAML format.
@@ -99,6 +94,9 @@ pub struct PipelineSpec {
     /// runtime drives it as an in-process `EventSource`. Mutually exclusive
     /// with the loadgen `source` in practice.
     pub source_node: Option<BoundaryNode>,
+    /// Built-in native dataset source (`source: { kind: dataset, ... }`) driven
+    /// directly inside `master` on an SPSC or MPMC ingress ring.
+    pub dataset_source: Option<epico_engine::spec::DatasetSourceSpec>,
     /// Native sink node (option A): `sink: { placement, src: ./x.rs }`. Compiled
     /// into the agent and driven as an in-process `EventSink`.
     pub sink_node: Option<BoundaryNode>,
@@ -110,6 +108,12 @@ pub struct PipelineSpec {
     /// Useful when the goal is the cleanest possible tail-latency numbers
     /// and resource numbers are coming from elsewhere (e.g. a sidecar).
     pub resource_sample_interval_ms: u64,
+    /// Maximum wall-clock time for component initialization.
+    pub init_budget_ms: u64,
+    /// Maximum wall-clock time for one guest event invocation.
+    pub event_budget_ms: u64,
+    /// Wasmtime epoch-interruption granularity in milliseconds.
+    pub epoch_tick_ms: u64,
     /// Credit window for the dispatcher↔worker protocol. Default 1
     /// reproduces legacy strict-request/reply behaviour. Larger values
     /// amortise round-trip cost across multiple in-flight events,
@@ -137,6 +141,9 @@ pub struct PipelineSpec {
     /// Transport for stage-to-stage in-process edges:
     /// `zmq` (default) | `mpmc` | `spsc`
     pub edge_impl: String,
+    /// Slot capacity of each shared MPMC edge. Default 1024. Environment
+    /// override at launch: `EPICO_EDGE_CAP`.
+    pub edge_cap: usize,
     /// Slot capacity of each individual SPSC ring. Only used when
     /// `edge_impl: spsc`. Default 256. Env override: EPICO_SPSC_RING_CAP.
     pub spsc_ring_cap: usize,
@@ -151,35 +158,12 @@ pub struct PipelineSpec {
     /// The cost-model controller, if the pipeline asks for one. Mutually
     /// exclusive with `morphs:` — see [`RawController`].
     pub controller: Option<RawController>,
+    /// Declared QoS intents (Cardiff PoC). Validated here, then passed to the
+    /// agent verbatim so its evaluator can report attainment.
+    pub intents: Option<epico_engine::spec::IntentsSpec>,
 }
 
-/// The `controller:` block, passed through to the agent verbatim.
-///
-/// Deliberately NOT validated knob by knob here: every field is a policy
-/// tunable whose default is derived from M2's measurements and lives in the
-/// agent, and duplicating those defaults in the CLI is how the two drift apart.
-/// What the CLI does enforce is the mutual exclusion with `morphs:`, because
-/// that is a pipeline-authoring error worth catching before a build rather than
-/// halfway through a benchmark run.
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct RawController {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub period_s: Option<f64>,
-    #[serde(default)]
-    pub alpha: Option<f64>,
-    #[serde(default)]
-    pub cooldown_fuse_s: Option<f64>,
-    #[serde(default)]
-    pub cooldown_split_s: Option<f64>,
-    #[serde(default)]
-    pub significance_floor_us: Option<f64>,
-    #[serde(default)]
-    pub window_s: Option<u64>,
-    #[serde(default)]
-    pub min_rate_eps: Option<f64>,
-}
+pub use epico_engine::spec::{ControllerSpec as RawController, IntentsSpec as RawIntents};
 
 /// One scheduled topology morph. Exactly one action per entry.
 #[derive(Debug, Clone)]
@@ -331,6 +315,9 @@ struct NewFormat {
     /// `morphs:` emits, not a layer on top of it.
     #[serde(default)]
     controller: Option<RawController>,
+    /// QoS intents for the out-of-process agents. See [`RawIntents`].
+    #[serde(default)]
+    intents: Option<RawIntents>,
     #[serde(default)]
     deploy: DeploySpec,
     /// Optional event source launched alongside the agent. See `SourceSpec`.
@@ -437,6 +424,12 @@ struct DeploySpec {
     /// Default 1000. Set to 0 to disable the sampler entirely (no kernel
     /// trap once per tick — useful when chasing clean tail-latency numbers).
     resource_sample_interval_ms: Option<u64>,
+    /// Maximum component-initialization time. Default 5000 ms.
+    init_budget_ms: Option<u64>,
+    /// Maximum time for one guest event call. Default 1000 ms.
+    event_budget_ms: Option<u64>,
+    /// Wasmtime epoch-interruption granularity. Default 4 ms; maximum 100 ms.
+    epoch_tick_ms: Option<u64>,
     /// Credit window for dispatcher↔worker flow control. Default 1.
     credit_window: Option<u32>,
     /// Events packed into one ROUTER message to a worker. Default 1 (one
@@ -465,87 +458,268 @@ struct DeploySpec {
     ///   `mpmc` — crossbeam bounded ring shared across all replica pairs
     ///   `spsc` — FastFlow-style N×M SPSC mesh (one ring per prod/cons pair)
     edge_impl: Option<String>,
+    /// Slot capacity of each shared MPMC ring. Default 1024. Env override:
+    /// `EPICO_EDGE_CAP`.
+    edge_cap: Option<usize>,
     /// Slot capacity of each individual SPSC ring in the mesh. Only used when
     /// `edge_impl: spsc`. Default 256. Env override: EPICO_SPSC_RING_CAP.
     spsc_ring_cap: Option<usize>,
 }
 
-#[derive(Debug, Deserialize)]
-struct OldFormat {
-    pipeline: Vec<OldStage>,
-    dispatchers: Vec<OldDispatcher>,
-    #[serde(default)]
-    sinks: Vec<OldSink>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OldStage {
-    name: String,
-    #[serde(default)]
-    wasm: Option<String>,
-    #[serde(default)]
-    input: Option<String>,
-    #[serde(default)]
-    output: Option<String>,
-    slo: OldSlo,
-}
-
-#[derive(Debug, Deserialize)]
-struct OldSlo {
-    #[serde(default)]
-    p99_ms: Option<f64>,
-    max_replicas: usize,
-    min_replicas: usize,
-    #[serde(default)]
-    queue_up: Option<f64>,
-    #[serde(default)]
-    queue_down: Option<f64>,
-    #[serde(default)]
-    cooldown_up_s: Option<f64>,
-    #[serde(default)]
-    cooldown_down_s: Option<f64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OldDispatcher {
-    name: String,
-    push_port: u16,
-    pull_port: u16,
-    ctrl_port: u16,
-}
-
-#[derive(Debug, Deserialize)]
-struct OldSink {
-    #[allow(dead_code)]
-    name: String,
-    push_port: u16,
-}
-
 // ---------------------------------------------------------------------------
-// Public entry point: load a pipeline file, detect format, produce spec.
+// Public entry point: load a pipeline.yaml and produce PipelineSpec.
 // ---------------------------------------------------------------------------
 
 pub fn load(path: &Path) -> Result<PipelineSpec> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("reading pipeline file {:?}", path))?;
-
-    // First parse as untyped to decide which format. `stages:` at the top
-    // level is the decisive new-format marker (old format uses `pipeline:`).
-    let peek: serde_yaml::Value =
-        serde_yaml::from_str(&text).with_context(|| format!("parsing {:?} as YAML", path))?;
-
-    let is_new = peek.get("stages").is_some() || peek.get("types").is_some();
     let yaml_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let raw: NewFormat = serde_yaml::from_str(&text)
+        .with_context(|| format!("parsing {:?} as pipeline.yaml", path))?;
+    from_new_format(raw, yaml_dir)
+}
 
-    if is_new {
-        let raw: NewFormat = serde_yaml::from_str(&text)
-            .with_context(|| format!("parsing {:?} as new-format pipeline", path))?;
-        from_new_format(raw, yaml_dir)
-    } else {
-        let raw: OldFormat = serde_yaml::from_str(&text)
-            .with_context(|| format!("parsing {:?} as old-format pipeline", path))?;
-        from_old_format(raw, yaml_dir)
+/// Validate the effective configuration after defaults have been applied.
+/// This is public within the CLI so code generation can defensively recheck a
+/// programmatically constructed `PipelineSpec` before it writes any files.
+pub fn validate_effective(spec: &PipelineSpec) -> Result<()> {
+    use std::collections::HashSet;
+
+    if spec.stages.is_empty() {
+        bail!("pipeline has no stages");
     }
+
+    let mut stage_names = HashSet::new();
+    for stage in &spec.stages {
+        if stage.name.trim().is_empty() {
+            bail!("stage name must not be empty");
+        }
+        if !stage_names.insert(stage.name.as_str()) {
+            bail!("duplicate stage name {:?}", stage.name);
+        }
+
+        let s = &stage.scaling;
+        if s.max_replicas == 0 {
+            bail!(
+                "stage {:?}: scaling.max must be greater than zero (use min: 0 with a positive max for scale-to-zero)",
+                stage.name
+            );
+        }
+        if s.min_replicas > s.max_replicas {
+            bail!(
+                "stage {:?}: scaling.min ({}) exceeds scaling.max ({})",
+                stage.name,
+                s.min_replicas,
+                s.max_replicas
+            );
+        }
+        validate_finite_nonnegative(&stage.name, "queue_up", s.queue_up)?;
+        validate_finite_nonnegative(&stage.name, "queue_down", s.queue_down)?;
+        if s.queue_down > s.queue_up {
+            bail!(
+                "stage {:?}: scaling.queue_down ({}) exceeds queue_up ({})",
+                stage.name,
+                s.queue_down,
+                s.queue_up
+            );
+        }
+        validate_finite_nonnegative(&stage.name, "cooldown_up_s", s.cooldown_up_s)?;
+        validate_finite_nonnegative(&stage.name, "cooldown_down_s", s.cooldown_down_s)?;
+        if !s.p99_ms.is_finite() || s.p99_ms <= 0.0 {
+            bail!(
+                "stage {:?}: scaling.p99_ms must be finite and greater than zero, got {}",
+                stage.name,
+                s.p99_ms
+            );
+        }
+    }
+
+    let mut node_names = HashSet::new();
+    for node in &spec.nodes {
+        if node.name.trim().is_empty() {
+            bail!("node name must not be empty");
+        }
+        if !node_names.insert(node.name.as_str()) {
+            bail!("duplicate node name {:?}", node.name);
+        }
+    }
+    if !node_names.contains(spec.this_host.as_str()) {
+        bail!(
+            "deploy.this_host {:?} does not match any declared node",
+            spec.this_host
+        );
+    }
+    for stage in &spec.stages {
+        if !node_names.contains(stage.placement.as_str()) {
+            bail!(
+                "stage {:?}: placement {:?} does not match any declared node",
+                stage.name,
+                stage.placement
+            );
+        }
+    }
+    if let Some(source) = &spec.source_node {
+        if !node_names.contains(source.placement.as_str()) {
+            bail!(
+                "source placement {:?} does not match any declared node",
+                source.placement
+            );
+        }
+    }
+    if let Some(sink) = &spec.sink_node {
+        if !node_names.contains(sink.placement.as_str()) {
+            bail!(
+                "sink placement {:?} does not match any declared node",
+                sink.placement
+            );
+        }
+    }
+
+    for (from, to) in &spec.edges {
+        if !stage_names.contains(from.as_str()) {
+            bail!("edge source {:?} is not a declared stage", from);
+        }
+        if !stage_names.contains(to.as_str()) {
+            bail!("edge target {:?} is not a declared stage", to);
+        }
+    }
+
+    match spec.event_format.as_str() {
+        "json" | "binary" | "epico-binary" => {}
+        other => bail!("deploy.event_format {:?} is invalid; expected `json` or `binary`", other),
+    }
+    match spec.source_format.as_str() {
+        "json" | "binary" | "epico-binary" => {}
+        other => bail!("deploy.source_format {:?} is invalid; expected `json` or `binary`", other),
+    }
+    match spec.ingress_mode.as_str() {
+        "socket" | "inprocess" | "inproc" => {}
+        other => bail!("deploy.ingress_mode {:?} is invalid; expected `socket` or `inprocess`", other),
+    }
+    match spec.edge_impl.as_str() {
+        "zmq" | "mpmc" | "spsc" => {}
+        other => bail!("deploy.edge_impl {:?} is invalid; expected `zmq`, `mpmc`, or `spsc`", other),
+    }
+
+    for (type_name, typedef) in &spec.types {
+        if type_name.trim().is_empty() {
+            bail!("type name must not be empty");
+        }
+        for (field_name, field_type) in &typedef.fields {
+            if field_name.trim().is_empty() {
+                bail!("type {:?} has an empty field name", type_name);
+            }
+            let base = field_type.strip_suffix('?').unwrap_or(field_type);
+            if !matches!(
+                base,
+                "string" | "str" | "f64" | "float" | "double" |
+                "f32" | "float32" | "u64" | "uint64" |
+                "u32" | "uint32" | "uint" | "s64" | "int64" | "int" |
+                "s32" | "int32" | "bool" | "boolean"
+            ) {
+                bail!(
+                    "type {:?} field {:?}: unsupported scalar type {:?}; supported types are string, f64, f32, u64, u32, s64, s32 and bool, optionally suffixed with `?`",
+                    type_name,
+                    field_name,
+                    field_type
+                );
+            }
+        }
+    }
+    if !spec.types.is_empty() {
+        for stage in &spec.stages {
+            if !spec.types.contains_key(&stage.input_type) {
+                bail!(
+                    "stage {:?} input type {:?} is not declared in `types:`",
+                    stage.name,
+                    stage.input_type
+                );
+            }
+            if !spec.types.contains_key(&stage.output_type) {
+                bail!(
+                    "stage {:?} output type {:?} is not declared in `types:`",
+                    stage.name,
+                    stage.output_type
+                );
+            }
+        }
+    }
+
+    if spec.credit_window == 0 {
+        bail!("deploy.credit_window must be greater than zero");
+    }
+    if spec.batch_events == 0 {
+        bail!("deploy.batch_events must be greater than zero");
+    }
+    if spec.edge_cap == 0 {
+        bail!("deploy.edge_cap must be greater than zero");
+    }
+    if spec.spsc_ring_cap == 0 {
+        bail!("deploy.spsc_ring_cap must be greater than zero");
+    }
+    if spec.source_threads == Some(0) {
+        bail!("deploy.source_threads must be greater than zero when set");
+    }
+    validate_bounded_positive_u64("deploy.init_budget_ms", spec.init_budget_ms, 3_600_000)?;
+    validate_bounded_positive_u64("deploy.event_budget_ms", spec.event_budget_ms, 3_600_000)?;
+    validate_bounded_positive_u64("deploy.epoch_tick_ms", spec.epoch_tick_ms, 100)?;
+
+    let required_ports = spec
+        .stages
+        .len()
+        .checked_mul(3)
+        .and_then(|n| n.checked_sub(1))
+        .ok_or_else(|| anyhow!("pipeline has too many stages to allocate dispatcher ports"))?;
+    if required_ports > (u16::MAX - spec.port_base) as usize {
+        bail!(
+            "deploy.port_base {} leaves too few ports for {} stage dispatcher(s)",
+            spec.port_base,
+            spec.stages.len()
+        );
+    }
+
+    for morph in &spec.morphs {
+        if !morph.at_s.is_finite() || morph.at_s < 0.0 {
+            bail!("morph time must be finite and nonnegative, got {}", morph.at_s);
+        }
+    }
+
+    if let Some(controller) = &spec.controller {
+        epico_engine::spec::validate_controller_spec(
+            controller,
+            !spec.morphs.is_empty(),
+            !spec.fusible.is_empty(),
+        )?;
+    }
+
+    if let Some(i) = &spec.intents {
+        let min_total: usize = spec.stages.iter().map(|s| s.scaling.min_replicas).sum();
+        epico_engine::spec::validate_intents_spec(i, min_total)?;
+    }
+
+    Ok(())
+}
+
+fn validate_finite_nonnegative(stage: &str, field: &str, value: f64) -> Result<()> {
+    if !value.is_finite() || value < 0.0 {
+        bail!(
+            "stage {:?}: scaling.{} must be finite and nonnegative, got {}",
+            stage,
+            field,
+            value
+        );
+    }
+    Ok(())
+}
+
+fn validate_bounded_positive_u64(name: &str, value: u64, maximum: u64) -> Result<()> {
+    if value == 0 {
+        bail!("{name} must be greater than zero");
+    }
+    if value > maximum {
+        bail!("{name} must not exceed {maximum}, got {value}");
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -836,12 +1010,17 @@ fn from_new_format(raw: NewFormat, yaml_dir: &Path) -> Result<PipelineSpec> {
     // new format — the first dispatcher binds here and the loadgen (or any
     // external producer) connects here. Omitting it would leave the entry
     // endpoint implicit, which is the ambiguity we're moving away from.
-    // A native source node generates events in-process, so there's no ingress
-    // URI to bind — only require one otherwise.
-    let has_native_source = raw.source.as_ref().map(|s| s.src.is_some()).unwrap_or(false);
+    // An in-process source node (`src: ./x.rs` or `kind: dataset`) generates
+    // events directly onto an internal ring, so there is no external ingress
+    // URI to bind unless explicitly declared.
+    let has_inproc_source = raw
+        .source
+        .as_ref()
+        .map(|s| s.src.is_some() || s.kind.as_deref() == Some("dataset"))
+        .unwrap_or(false);
     let ingress = match raw.deploy.ingress.clone() {
         Some(uri) => uri,
-        None if has_native_source => "inproc://source".to_string(),
+        None if has_inproc_source => "inproc://source".to_string(),
         None => {
             return Err(anyhow!(
                 "deploy.ingress: is required. Declare the pipeline entry URI \
@@ -853,10 +1032,27 @@ fn from_new_format(raw: NewFormat, yaml_dir: &Path) -> Result<PipelineSpec> {
         }
     };
 
-    // Source can be either the loadgen declaration (`kind: loadgen`) or a
-    // native source node (`src: ./x.rs`). The presence of `src` selects the
-    // native node; otherwise it's the legacy loadgen source.
-    let (loadgen_source, source_node) = match raw.source {
+    // Identify entry stage's declared input fields (used to type `kind: dataset` columns).
+    let entry_input_fields: Vec<epico_engine::spec::DatasetFieldSpec> = stages
+        .iter()
+        .find(|st| !edges.iter().any(|(_, to)| to == &st.name))
+        .and_then(|entry| raw.types.get(&entry.input_type))
+        .map(|tdef| {
+            tdef.fields
+                .iter()
+                .map(|(fname, fty)| epico_engine::spec::DatasetFieldSpec {
+                    name: fname.clone(),
+                    ty: fty.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Source can be:
+    //   1) `src: ./x.rs`    — user-compiled native Rust `EventSource`
+    //   2) `kind: dataset`  — built-in native Rust dataset ring node
+    //   3) `kind: loadgen`  — external `epico-loadgen` producer process
+    let (loadgen_source, source_node, dataset_source) = match raw.source {
         Some(s) => {
             if let Some(src_rel) = s.src {
                 let abs = yaml_dir.join(&src_rel);
@@ -864,14 +1060,104 @@ fn from_new_format(raw: NewFormat, yaml_dir: &Path) -> Result<PipelineSpec> {
                     bail!("source: src file not found: {:?}", abs);
                 }
                 let placement = s.placement.unwrap_or_else(|| this_host.clone());
-                (None, Some(BoundaryNode { placement, src: abs }))
+                (None, Some(BoundaryNode { placement, src: abs }), None)
             } else if let Some(kind) = s.kind {
-                (Some(SourceSpec { kind, params: s.params }), None)
+                let mut params = s.params;
+                for key in ["trace_file", "payload_file"] {
+                    if let Some(serde_yaml::Value::String(rel)) = params.get(key).cloned() {
+                        let p = Path::new(&rel);
+                        let abs = if p.is_absolute() {
+                            p.to_path_buf()
+                        } else {
+                            yaml_dir.join(p)
+                        };
+                        if !abs.is_file() {
+                            bail!("source.{key} file not found: {:?}", abs);
+                        }
+                        params.insert(
+                            key.to_string(),
+                            serde_yaml::Value::String(abs.display().to_string()),
+                        );
+                    }
+                }
+                if kind == "dataset" {
+                    if let Some(ref pl) = s.placement {
+                        if !node_names.contains(pl.as_str()) {
+                            bail!("source placement {:?} does not match any declared node", pl);
+                        }
+                    }
+                    let payload_file = params
+                        .get("payload_file")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .ok_or_else(|| anyhow!("source (kind: dataset) requires `payload_file`"))?;
+                    let trace_file = params
+                        .get("trace_file")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let rate = params.get("rate").and_then(|v| v.as_u64());
+                    let duration_s = params
+                        .get("duration")
+                        .or_else(|| params.get("duration_s"))
+                        .and_then(|v| v.as_f64());
+                    let count = params.get("count").and_then(|v| v.as_u64());
+                    let default_pace = if trace_file.is_some() {
+                        "trace"
+                    } else if rate.is_some() {
+                        "steady"
+                    } else {
+                        "max"
+                    };
+                    let pace = params
+                        .get("pace")
+                        .or_else(|| params.get("profile"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(default_pace)
+                        .to_ascii_lowercase();
+                    if !matches!(pace.as_str(), "trace" | "steady" | "max") {
+                        bail!(
+                            "source.pace {:?} is invalid for kind: dataset; expected `trace`, `steady`, or `max`",
+                            pace
+                        );
+                    }
+                    if pace == "trace" && trace_file.is_none() {
+                        bail!("source (kind: dataset, pace: trace) requires `trace_file`");
+                    }
+                    let drop_policy = params
+                        .get("drop_policy")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("backpressure")
+                        .to_ascii_lowercase();
+                    if !matches!(drop_policy.as_str(), "backpressure" | "shed" | "drain_trace") {
+                        bail!(
+                            "source.drop_policy {:?} is invalid; expected `backpressure`, `shed`, or `drain_trace`",
+                            drop_policy
+                        );
+                    }
+                    let key_field = params
+                        .get("key_field")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    let ds = epico_engine::spec::DatasetSourceSpec {
+                        payload_file,
+                        trace_file,
+                        pace,
+                        rate,
+                        duration_s,
+                        count,
+                        drop_policy,
+                        key_field,
+                        fields: entry_input_fields,
+                    };
+                    (None, None, Some(ds))
+                } else {
+                    (Some(SourceSpec { kind, params }), None, None)
+                }
             } else {
-                bail!("source: needs either `kind: loadgen` or `src: ./file.rs`");
+                bail!("source: needs `kind: dataset`, `kind: loadgen`, or `src: ./file.rs`");
             }
         }
-        None => (None, None),
+        None => (None, None, None),
     };
     let sink_node = match raw.sink {
         Some(b) => {
@@ -903,13 +1189,19 @@ fn from_new_format(raw: NewFormat, yaml_dir: &Path) -> Result<PipelineSpec> {
         other => bail!("deploy.ingress_mode {:?} is invalid; expected `socket` or `inprocess`", other),
     }
 
-    let edge_impl = raw.deploy.edge_impl.unwrap_or_else(|| "zmq".to_string());
+    let edge_impl = raw.deploy.edge_impl.unwrap_or_else(|| {
+        if has_inproc_source {
+            "spsc".to_string()
+        } else {
+            "zmq".to_string()
+        }
+    });
     match edge_impl.as_str() {
         "zmq" | "mpmc" | "spsc" => {}
         other => bail!("deploy.edge_impl {:?} is invalid; expected `zmq`, `mpmc`, or `spsc`", other),
     }
 
-    Ok(PipelineSpec {
+    let spec = PipelineSpec {
         package: raw.package,
         nodes,
         this_host,
@@ -921,12 +1213,15 @@ fn from_new_format(raw: NewFormat, yaml_dir: &Path) -> Result<PipelineSpec> {
             .collector
             .unwrap_or_else(|| "tcp://localhost:9999".to_string()),
         port_base: raw.deploy.port_base.unwrap_or(9000),
-        host: raw.deploy.host.unwrap_or_else(|| "localhost".to_string()),
         types: raw.types,
         source: loadgen_source,
         source_node,
+        dataset_source,
         sink_node,
         resource_sample_interval_ms: raw.deploy.resource_sample_interval_ms.unwrap_or(1000),
+        init_budget_ms: raw.deploy.init_budget_ms.unwrap_or(5_000),
+        event_budget_ms: raw.deploy.event_budget_ms.unwrap_or(1_000),
+        epoch_tick_ms: raw.deploy.epoch_tick_ms.unwrap_or(4),
         credit_window: raw.deploy.credit_window.unwrap_or(1),
         batch_events: raw.deploy.batch_events.unwrap_or(1),
         event_format,
@@ -934,11 +1229,15 @@ fn from_new_format(raw: NewFormat, yaml_dir: &Path) -> Result<PipelineSpec> {
         ingress_mode,
         source_threads: raw.deploy.source_threads,
         edge_impl,
+        edge_cap: raw.deploy.edge_cap.unwrap_or(1024),
         spsc_ring_cap: raw.deploy.spsc_ring_cap.unwrap_or(256),
         fusible,
         morphs,
         controller,
-    })
+        intents: raw.intents.clone(),
+    };
+    validate_effective(&spec)?;
+    Ok(spec)
 }
 
 /// Parse an `a -> b` spec, whitespace-flexible. Shared by `edges:` and
@@ -949,122 +1248,4 @@ fn parse_arrow(spec: &str) -> Result<(String, String)> {
         bail!("bad spec {:?}; expected 'from -> to'", spec);
     }
     Ok((parts[0].to_string(), parts[1].to_string()))
-}
-
-fn from_old_format(raw: OldFormat, yaml_dir: &Path) -> Result<PipelineSpec> {
-    if raw.pipeline.is_empty() {
-        bail!("pipeline has no stages");
-    }
-
-    // Old-format YAMLs predate multi-host placement. Synthesize a single
-    // implicit "local" node and pin every stage to it. Behavior stays
-    // identical to before the placement field existed.
-    let implicit_placement = "local".to_string();
-
-    // Old format requires a wasm path per stage (we don't build from src).
-    let stages: Result<Vec<StageSpec>> = raw
-        .pipeline
-        .into_iter()
-        .map(|s| {
-            let wasm = s
-                .wasm
-                .ok_or_else(|| anyhow!("old-format stage {} missing `wasm` field", s.name))?;
-            let abs = yaml_dir.join(&wasm);
-            let scaling = ScalingSpec {
-                min_replicas: s.slo.min_replicas,
-                max_replicas: s.slo.max_replicas,
-                p99_ms: s.slo.p99_ms.unwrap_or(50.0),
-                queue_up: s.slo.queue_up.unwrap_or(50.0),
-                queue_down: s.slo.queue_down.unwrap_or(0.0),
-                cooldown_up_s: s.slo.cooldown_up_s.unwrap_or(0.1),
-                cooldown_down_s: s.slo.cooldown_down_s.unwrap_or(5.0),
-            };
-            Ok(StageSpec {
-                name: s.name,
-                input_type: "event".to_string(),
-                output_type: "event".to_string(),
-                source: StageSource::PrebuiltWasm(abs),
-                scaling,
-                placement: implicit_placement.clone(),
-                deps: BTreeMap::new(),
-            })
-        })
-        .collect();
-    let stages = stages?;
-
-    // Linear topology from stage order.
-    let edges: Vec<(String, String)> = stages
-        .windows(2)
-        .map(|w| (w[0].name.clone(), w[1].name.clone()))
-        .collect();
-
-    // Collector: look in sinks block; fallback to last stage's output if
-    // explicit; fallback to default.
-    let collector = raw
-        .sinks
-        .first()
-        .map(|s| format!("tcp://localhost:{}", s.push_port))
-        .unwrap_or_else(|| "tcp://localhost:9999".to_string());
-
-    // port_base for old format: use the lowest ctrl_port as base. This
-    // is informational only; we keep the explicit dispatcher ports when
-    // we emit runtime.yaml later.
-    let port_base = raw
-        .dispatchers
-        .iter()
-        .map(|d| d.ctrl_port.min(d.push_port).min(d.pull_port))
-        .min()
-        .unwrap_or(9000);
-
-    // Synthesize an ingress URI for old-format YAMLs. The old format never
-    // declared an explicit entry point; it implicitly relied on connecting
-    // to the first dispatcher's push port on localhost. We materialize that
-    // convention so downstream code (codegen, loadgen) can treat ingress as
-    // always-present without special-casing the format.
-    let ingress = match raw.dispatchers.first() {
-        Some(d) => format!("tcp://localhost:{}", d.push_port),
-        None => format!("tcp://localhost:{}", port_base),
-    };
-
-    Ok(PipelineSpec {
-        package: "epico:legacy@0.1.0".to_string(),
-        nodes: vec![NodeSpec {
-            name: implicit_placement.clone(),
-            host: "127.0.0.1".to_string(),
-            force_tcp: false,
-        }],
-        this_host: implicit_placement,
-        stages,
-        edges,
-        ingress,
-        collector,
-        port_base,
-        host: "localhost".to_string(),
-        types: BTreeMap::new(),
-        source: None,
-        source_node: None,
-        sink_node: None,
-        // Old-format YAMLs predate this knob; keep the historical 1 Hz cadence
-        // so existing legacy pipelines produce identical resource plots.
-        resource_sample_interval_ms: 1000,
-        // Old-format YAMLs predate flow control too; keep the strict
-        // request/reply protocol that they were designed against.
-        credit_window: 1,
-        // Old-format YAMLs predate batching; one event per message.
-        batch_events: 1,
-        event_format: "json".to_string(),
-        // Old-format YAMLs predate binary ingest / spine collapse; preserve the
-        // original socket-based JSON ingress.
-        source_format: "json".to_string(),
-        ingress_mode: "socket".to_string(),
-        source_threads: None,
-        // Old-format YAMLs predate in-process edges; keep ZMQ path unchanged.
-        edge_impl: "zmq".to_string(),
-        spsc_ring_cap: 256,
-        // Old-format YAMLs predate runtime morphing: static topology only, and
-        // so nothing for a controller to propose either.
-        fusible: Vec::new(),
-        morphs: Vec::new(),
-        controller: None,
-    })
 }

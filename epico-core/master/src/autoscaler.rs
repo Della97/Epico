@@ -1,28 +1,234 @@
-//! Per-stage autoscaler — one thread per stage, ticks every `TICK_MS` (1 ms).
+//! Per-stage autoscaler — one thread per stage, on an adaptive tick.
+//!
+//! The tick used to be a flat 1 ms (IMPROVEMENTS.md 1.1): 1000 wakeups/s per
+//! stage for the life of the process, each one taking the queue-depth reading
+//! and, on the zmq path, hammering a `try_lock` on the shared telemetry mutex.
+//! At 20 stages that is 20k wakeups/s, and the overwhelming majority of them
+//! find nothing to do.
+//!
+//! Now the loop runs fast (1 ms) only while a scaling decision could actually
+//! fire, and backs off to `idle` (20 ms) otherwise. "Could actually fire" is
+//! the precise condition, not a proxy for it: a stage pinned at `max_replicas`
+//! with a deep queue has nothing to decide, so polling it at 1 kHz buys
+//! nothing but CPU. See `next_tick_period` below.
+//!
+//! ## Time, not ticks
+//!
+//! Everything the loop measures in the time domain — the cooldown vote
+//! thresholds, the post-spawn settle window, the queue-depth sample cadence —
+//! is accumulated in **milliseconds actually elapsed**, not in tick counts.
+//! Under a fixed 1 ms tick the two are interchangeable and the original code
+//! used counts; under a variable tick they are not, and a count would silently
+//! stretch every cooldown by the idle factor. The elapsed-time form is
+//! invariant under any tick period, including the old fixed one.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use wasmtime::component::{Component, Linker as ComponentLinker};
-use wasmtime::{Engine, Store};
-use wasmtime_wasi::{ResourceTable, WasiCtxBuilder};
-use wasmtime_wasi_http::WasiHttpCtx;
+use wasmtime::Engine;
 
 use epico_logger::Logger;
 use epico_logger::{error, info, warn};
 
-use crate::config::{make_pull_endpoint, make_push_endpoint, PipelineStage};
+use crate::config::PipelineStage;
 use crate::eos::StageEosBarrier;
 use crate::host::HostState;
 use crate::spsc::{EdgeInSrc, EdgeOutSrc};
 use crate::telemetry::live::{StageTiming, TimingCursor};
-use crate::telemetry::{record_event, stats::round3, RunTelemetry, ScalingEvent};
-use crate::worker::{spawn_worker, OutputSpec, WorkerChain, WorkerHandle};
+use crate::telemetry::{
+    push_bounded, record_event, stats::round3, RunTelemetry, ScalingEvent, SERIES_SAMPLE_CAP,
+};
+use crate::worker::{
+    forward_eos_direct, spawn_worker, OutputSpec, WorkerChain, WorkerHandle, WorkerSpawnArgs,
+};
 
-const TICK_MS: u64 = 1;
-const SPAWN_SETTLE_TICKS: u32 = 3;
+/// Queue-threshold regulator decision for one observation window. Downstream
+/// blockage suppresses horizontal scale-up once a stage is live: adding more
+/// producers to a full boundary can only amplify pressure. A zero-replica
+/// stage is exempt so its first worker can reopen the flow path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegulatorSignal {
+    ScaleUp,
+    ScaleDown,
+    Hold,
+    OutputBlocked,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RegulatorVotes {
+    up_ms: u64,
+    down_ms: u64,
+    output_suppression_active: bool,
+}
+
+impl RegulatorVotes {
+    /// Apply the exact state transition used by the live regulator. Returns
+    /// true only on entry into an output-blocked episode, allowing telemetry
+    /// to count episodes without recording every control-loop tick.
+    fn observe(&mut self, signal: RegulatorSignal, elapsed_ms: u64) -> bool {
+        let entered_suppression = signal == RegulatorSignal::OutputBlocked
+            && !self.output_suppression_active;
+        match signal {
+            RegulatorSignal::ScaleUp => {
+                self.up_ms = self.up_ms.saturating_add(elapsed_ms);
+                self.down_ms = 0;
+                self.output_suppression_active = false;
+            }
+            RegulatorSignal::ScaleDown => {
+                self.down_ms = self.down_ms.saturating_add(elapsed_ms);
+                self.up_ms = 0;
+                self.output_suppression_active = false;
+            }
+            RegulatorSignal::Hold => {
+                self.up_ms = self.up_ms.saturating_sub(elapsed_ms);
+                self.down_ms = self.down_ms.saturating_sub(elapsed_ms);
+                self.output_suppression_active = false;
+            }
+            RegulatorSignal::OutputBlocked => {
+                self.up_ms = 0;
+                self.down_ms = 0;
+                self.output_suppression_active = true;
+            }
+        }
+        entered_suppression
+    }
+}
+
+/// Advance one autoscaler-owned timing cursor and append the resulting window
+/// to the run summary. Keeping this operation in one place is important at
+/// shutdown: workers publish their residual local window immediately before
+/// exiting, after the last periodic sample may already have run.
+fn append_stage_timing(
+    cursor: &mut TimingCursor,
+    timing: &StageTiming,
+    telemetry: &mut RunTelemetry,
+    stage: &str,
+    include_service_samples: bool,
+) -> bool {
+    let Some(delta) = cursor.advance(timing) else {
+        return false;
+    };
+
+    if include_service_samples {
+        push_bounded(
+            telemetry.total_us_samples.entry(stage.to_owned()).or_default(),
+            SERIES_SAMPLE_CAP,
+            delta.total_ns_per_event,
+        );
+        push_bounded(
+            telemetry.serde_us_samples.entry(stage.to_owned()).or_default(),
+            SERIES_SAMPLE_CAP,
+            delta.serde_ns_per_event,
+        );
+    }
+    push_bounded(
+        telemetry.input_wait_ns_samples.entry(stage.to_owned()).or_default(),
+        SERIES_SAMPLE_CAP,
+        delta.input_wait_ns_per_event,
+    );
+    push_bounded(
+        telemetry.output_blocked_ns_samples.entry(stage.to_owned()).or_default(),
+        SERIES_SAMPLE_CAP,
+        delta.output_blocked_ns_per_event,
+    );
+    true
+}
+
+fn regulator_signal(
+    queue_depth: f64,
+    queue_up: f64,
+    queue_down: f64,
+    current_replicas: usize,
+    output_backpressured: bool,
+) -> RegulatorSignal {
+    if queue_depth > queue_up {
+        if current_replicas > 0 && output_backpressured {
+            RegulatorSignal::OutputBlocked
+        } else {
+            RegulatorSignal::ScaleUp
+        }
+    } else if queue_depth <= queue_down {
+        RegulatorSignal::ScaleDown
+    } else {
+        RegulatorSignal::Hold
+    }
+}
+
+/// Aggregate the stage's physical output boundaries. `Some(true)` is safe as
+/// soon as any observable boundary is blocked. `Some(false)` requires every
+/// expected boundary to be observable and clear; external ZMQ edges remain
+/// explicitly `None` because their producer wait state lives elsewhere.
+fn output_backpressure(output_edges: &[EdgeOutSrc], expected_outputs: usize) -> Option<bool> {
+    if output_edges.iter().any(EdgeOutSrc::is_backpressured) {
+        return Some(true);
+    }
+    if expected_outputs == 0 || output_edges.len() == expected_outputs {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Tick period while a scaling decision is live.
+const DEFAULT_TICK_MS: u64 = 1;
+
+/// Tick period while the stage is stable and no decision can fire.
+const DEFAULT_IDLE_TICK_MS: u64 = 20;
+
+/// Quiet window after a spawn before another scaling decision may fire, so a
+/// freshly-spawned replica gets a chance to start draining the queue before
+/// its absence is voted on again.
+const SPAWN_SETTLE_MS: u64 = 3;
+
+/// Readings the loop aims to take across whichever cooldown window is live.
+/// Ten is comfortably enough to resolve the moment a vote threshold is
+/// crossed: the votes themselves are accumulated in elapsed milliseconds, so
+/// the tick controls only how promptly the crossing is *noticed*, and the
+/// worst-case lateness is one tick.
+const COOLDOWN_SAMPLES: u64 = 10;
+
+/// Cadence of the queue-depth / worker-timing time series.
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Rate limit on the "queue depth at max replicas" warning. Previously this
+/// was throttled by testing the vote counter against an exact tick value,
+/// which only worked because every tick was 1 ms; an explicit interval says
+/// the same thing and survives a variable tick.
+const SLO_WARN_INTERVAL: Duration = Duration::from_secs(1);
+
+/// A transient control timeout is recoverable (the REQ socket is rebuilt),
+/// but a missing dispatcher cannot leave the run alive forever with no
+/// workers being spawned. Five seconds is long relative to the 10 ms request
+/// timeout and short relative to benchmark runs.
+const DISPATCHER_CONTROL_FAILURE_LIMIT: Duration = Duration::from_secs(5);
+
+/// Resolve the (fast, idle) tick periods.
+///
+/// `EPICO_AUTOSCALER_IDLE_TICK_MS=1` collapses the two, restoring the old
+/// flat-1 ms behaviour from the same binary — which is how the A/B harness in
+/// `examples/three-stage-real/bench` measures this change. The idle period is
+/// never allowed below the fast one; inverting them would be silently absurd.
+fn tick_periods() -> (Duration, Duration) {
+    fn env_ms(key: &str, default: u64) -> u64 {
+        std::env::var(key)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(default)
+            .clamp(1, 1000)
+    }
+    let fast = env_ms("EPICO_AUTOSCALER_TICK_MS", DEFAULT_TICK_MS);
+    let idle = env_ms("EPICO_AUTOSCALER_IDLE_TICK_MS", DEFAULT_IDLE_TICK_MS).max(fast);
+    (Duration::from_millis(fast), Duration::from_millis(idle))
+}
+
+#[inline]
+fn shutdown_requires_drain(stage_stop: bool, global_shutdown: bool) -> bool {
+    stage_stop || global_shutdown
+}
 
 /// Load a stage's Wasm component, preferring an AOT .cwasm artifact next
 /// to the .wasm if it exists. Returns the loaded component, the wall-clock
@@ -30,49 +236,71 @@ const SPAWN_SETTLE_TICKS: u32 = 3;
 fn load_component(
     engine: &Engine,
     wasm_path: &str,
+    requested_mode: &str,
+    engine_settings: &epico_engine::EngineSettings,
     log: &Logger,
-) -> (Component, f64, &'static str) {
+) -> anyhow::Result<(Component, f64, &'static str)> {
     let cwasm_path = Path::new(wasm_path).with_extension("cwasm");
     let t_load = Instant::now();
 
-    if cwasm_path.exists() {
-        // SAFETY: deserialize_file requires the file to be a Wasmtime
-        // artifact produced by the same major.minor wasmtime version
-        // that the agent is linked against. The CLI's `aot_compile_stages`
-        // produces it via the bundled `wasmtime` CLI; if versions mismatch
-        // wasmtime returns an error here rather than miscompiling.
-        match unsafe { Component::deserialize_file(engine, &cwasm_path) } {
-            Ok(c) => {
-                let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-                info!(log, "AOT component loaded",
-                      path = cwasm_path.display(),
-                      load_ms = format!("{:.3}", load_ms));
-                return (c, load_ms, "aot");
-            }
-            Err(e) => {
-                warn!(log, "AOT deserialize failed; falling back to JIT",
-                      path = cwasm_path.display(),
-                      err = e);
-            }
+    if requested_mode == "aot" {
+        if !cwasm_path.exists() {
+            anyhow::bail!(
+                "AOT was requested for {wasm_path}, but {} is missing",
+                cwasm_path.display()
+            );
         }
+        let wasm_bytes = std::fs::read(wasm_path)
+            .map_err(|error| anyhow::anyhow!("failed to read source component {wasm_path}: {error}"))?;
+        let metadata_path = epico_engine::metadata_path(&cwasm_path);
+        let metadata_bytes = std::fs::read(&metadata_path).map_err(|error| anyhow::anyhow!(
+            "AOT metadata {} is missing or unreadable: {error}",
+            metadata_path.display()
+        ))?;
+        let metadata: epico_engine::ArtifactMetadata = serde_json::from_slice(&metadata_bytes)
+            .map_err(|error| anyhow::anyhow!(
+                "AOT metadata {} is invalid: {error}",
+                metadata_path.display()
+            ))?;
+        metadata.validate(engine_settings, &wasm_bytes).map_err(|error| anyhow::anyhow!(
+            "AOT artifact {} failed compatibility validation: {error}",
+            cwasm_path.display()
+        ))?;
+        // SAFETY: AOT artifacts are only accepted in explicit AOT mode. The
+        // CLI writes them locally and the sidecar above binds the source hash,
+        // target/CPU and every shared compile-relevant setting. Wasmtime still
+        // performs its own compatibility checks. This metadata is not a trust
+        // boundary: operators must not point Epico at an untrusted artifact.
+        let component = unsafe { Component::deserialize_file(engine, &cwasm_path) }
+            .map_err(|error| anyhow::anyhow!(
+                "requested AOT artifact {} is incompatible or invalid: {error}",
+                cwasm_path.display()
+            ))?;
+        let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+        info!(log, "AOT component loaded",
+              path = cwasm_path.display(),
+              load_ms = format!("{:.3}", load_ms));
+        return Ok((component, load_ms, "aot"));
     }
 
     let t_jit = Instant::now();
     let component = Component::from_file(engine, wasm_path)
-        .unwrap_or_else(|e| {
-            error!(log, "failed to load wasm component", err = e);
-            std::process::exit(1);
-        });
+        .map_err(|error| anyhow::anyhow!("failed to load wasm component {wasm_path}: {error}"))?;
     let compile_ms = t_jit.elapsed().as_secs_f64() * 1000.0;
     info!(log, "JIT component compiled",
           path = wasm_path,
           compile_ms = format!("{:.3}", compile_ms));
-    (component, compile_ms, "jit")
+    Ok((component, compile_ms, "jit"))
 }
 
 /// A component linker with WASI (and wasi:http when available) wired in.
-/// One per component: a fused stage builds several, one per half, so each
-/// half's imports resolve exactly as they did before fusion.
+/// One per component: a host-chained fused stage builds several, one per half,
+/// so each half's imports resolve exactly as they did before fusion.
+///
+/// It also provides `epico:pipeline/fuse-trace`, which only a build-time
+/// composed fused component imports: the glue calls `boundary` between halves
+/// and the host stamps the time, so the worker can still emit one hop per
+/// logical stage. Ordinary stages never import it, so defining it is inert.
 fn new_linker(engine: &Engine, log: &Logger) -> ComponentLinker<HostState> {
     let mut linker: ComponentLinker<HostState> = ComponentLinker::new(engine);
     wasmtime_wasi::add_to_linker_sync(&mut linker)
@@ -81,52 +309,82 @@ fn new_linker(engine: &Engine, log: &Logger) -> ComponentLinker<HostState> {
         warn!(log, "wasi:http not wired", err = e);
     }
     linker
+        .instance(FUSE_TRACE_IFACE)
+        .and_then(|mut trace| {
+            trace.func_wrap(
+                "boundary",
+                |mut cx: wasmtime::StoreContextMut<'_, HostState>, (_half,): (u32,)| {
+                    cx.data_mut().fuse_marks.push(epico_logger::wall_now());
+                    Ok(())
+                },
+            )
+        })
+        .expect("Failed to add fuse-trace to component linker");
+    linker
 }
 
-/// JIT-compile `.wasm` → `.cwasm` at cold-start time and create an
-/// `InstancePre`. Called only in `compile_mode == "jit"` on the first
-/// spawn; subsequent spawns reuse the cached `InstancePre`.
-///
-/// The `.cwasm` is written next to the `.wasm` so that if the agent
-/// is restarted (e.g. for a second run in the same target dir) it can
-/// fall back to deserializing the cached artifact instead of recompiling.
+/// The host interface a composed fused component imports. Must match the
+/// glue WIT that epico-cli generates.
+const FUSE_TRACE_IFACE: &str = "epico:pipeline/fuse-trace@0.1.0";
+
+/// Compile/load and link every component in a prospective physical stage
+/// without instantiating guest code or acquiring queue ownership. Morph
+/// transactions use this as their prepare phase before retiring old owners.
+pub(crate) fn prepare_worker_chain(
+    engine: &Engine,
+    engine_settings: &epico_engine::EngineSettings,
+    halves: &[(String, String)],
+    compile_mode: &str,
+    log: &Logger,
+) -> anyhow::Result<WorkerChain> {
+    let mut chain = Vec::with_capacity(halves.len());
+    for (logical_name, wasm_path) in halves {
+        let (component, _, _) = load_component(
+            engine,
+            wasm_path,
+            compile_mode,
+            engine_settings,
+            log,
+        )?;
+        let linker = new_linker(engine, log);
+        let instance_pre = linker.instantiate_pre(&component).map_err(|error| {
+            anyhow::anyhow!("{logical_name}: replacement component link failed: {error}")
+        })?;
+        chain.push((logical_name.clone(), Arc::new(instance_pre)));
+    }
+    if chain.is_empty() {
+        anyhow::bail!("replacement physical stage has no component halves");
+    }
+    Ok(chain)
+}
+
+/// Compile `.wasm` in memory at cold-start time and create an `InstancePre`.
+/// Avoids racy in-place `.cwasm` disk writes when multiple stages share a `.wasm`.
 fn jit_compile_and_instantiate(
-    engine:   &Engine,
+    engine: &Engine,
     wasm_path: &str,
-    linker:   ComponentLinker<HostState>,
-    log:      &Logger,
-) -> (wasmtime::component::InstancePre<HostState>, f64, f64) {
+    linker: ComponentLinker<HostState>,
+    log: &Logger,
+) -> anyhow::Result<(wasmtime::component::InstancePre<HostState>, f64, f64)> {
     let t_jit = Instant::now();
-    let wasm_bytes = std::fs::read(wasm_path).unwrap_or_else(|e| {
-        error!(log, "JIT: failed to read wasm", path = wasm_path, err = e);
-        std::process::exit(1);
-    });
-    let cwasm_bytes = engine.precompile_component(&wasm_bytes).unwrap_or_else(|e| {
-        error!(log, "JIT: precompile_component failed", path = wasm_path, err = e);
-        std::process::exit(1);
-    });
-    let cwasm_path = Path::new(wasm_path).with_extension("cwasm");
-    std::fs::write(&cwasm_path, &cwasm_bytes).unwrap_or_else(|e| {
-        error!(log, "JIT: cwasm write failed", path = cwasm_path.display(), err = e);
-        std::process::exit(1);
-    });
+    let wasm_bytes = std::fs::read(wasm_path)
+        .map_err(|error| anyhow::anyhow!("JIT failed to read {wasm_path}: {error}"))?;
+    let component = Component::new(engine, &wasm_bytes)
+        .map_err(|error| anyhow::anyhow!("JIT compile failed for {wasm_path}: {error}"))?;
     let compile_ms = t_jit.elapsed().as_secs_f64() * 1000.0;
-    // SAFETY: we just wrote this artifact from the same engine version.
-    let component = unsafe { Component::deserialize_file(engine, &cwasm_path) }
-        .unwrap_or_else(|e| {
-            error!(log, "JIT: cwasm deserialize failed", err = e);
-            std::process::exit(1);
-        });
     let t_pre = Instant::now();
     let instance_pre = linker
         .instantiate_pre(&component)
-        .expect("JIT: failed to create InstancePre");
+        .map_err(|error| anyhow::anyhow!("JIT failed to create InstancePre: {error}"))?;
     let instantiate_pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
-    info!(log, "JIT: compiled at cold-start",
-          wasm = wasm_path,
-          compile_ms = format!("{:.3}", compile_ms),
-          instantiate_pre_ms = format!("{:.3}", instantiate_pre_ms));
-    (instance_pre, compile_ms, instantiate_pre_ms)
+    info!(
+        log,
+        "JIT: compiled at cold-start",
+        wasm = wasm_path,
+        compile_ms = format!("{:.3}", compile_ms),
+        instantiate_pre_ms = format!("{:.3}", instantiate_pre_ms)
+    );
+    Ok((instance_pre, compile_ms, instantiate_pre_ms))
 }
 
 /// One stage's control loop.
@@ -154,16 +412,22 @@ pub(crate) fn run_autoscaler_loop(
     credit_window: u32,
     input_edge:    EdgeInSrc,
     output_edges:  Vec<EdgeOutSrc>,
+    output_targets: Vec<String>,
+    physical_transfers: Arc<crate::telemetry::physical::PhysicalTransferRegistry>,
+    topology_generation: u64,
     engine:        Engine,
+    engine_settings: epico_engine::EngineSettings,
     log:           Logger,
     telemetry:     Arc<Mutex<RunTelemetry>>,
     test_start:    Instant,
     compile_mode:  String,
     event_format:  String,
+    prepared_chain: Option<WorkerChain>,
     barrier:       Arc<StageEosBarrier>,
     stop:          Arc<AtomicBool>,
     initial_replicas: usize,
     live_replicas: Arc<std::sync::atomic::AtomicUsize>,
+    stage_ready: Arc<AtomicBool>,
     // Shared with every replica of this stage; sampled below on the same
     // decimated tick as `queue_depth_samples`. See `telemetry::live`.
     timing: Arc<StageTiming>,
@@ -172,41 +436,74 @@ pub(crate) fn run_autoscaler_loop(
     // state, and `queue_depth_samples` is decimated for the summary and lives
     // behind the telemetry mutex.
     live_queue_depth: Arc<AtomicU64>,
+    // `min`, `max` and `queue_up`, read every tick so `set-scaling` can retune
+    // a running stage. See `scaling.rs`.
+    scaling: Arc<crate::scaling::ScalingParams>,
 ) {
-    let min_rep  = stage.slo.min_replicas;
-    let max_rep  = stage.slo.max_replicas;
-    let queue_up = stage.slo.queue_up.unwrap_or(50.0);
+    let boot = scaling.snapshot();
+    let startup_target = boot.min.max(initial_replicas.min(boot.max));
     let queue_down = stage.slo.queue_down.unwrap_or(0.0);
-    let cooldown_up_ticks =
-        ((stage.slo.cooldown_up_s.unwrap_or(0.1) * 1000.0) as u64 / TICK_MS).max(1) as u32;
-    let cooldown_down_ticks =
-        ((stage.slo.cooldown_down_s.unwrap_or(5.0) * 1000.0) as u64 / TICK_MS).max(1) as u32;
+    // Cooldowns in milliseconds. Previously divided by the tick period to get
+    // a tick count, which made the configured `cooldown_up_s` mean what it
+    // says only for as long as the tick stayed 1 ms.
+    let cooldown_up_ms   = ((stage.slo.cooldown_up_s.unwrap_or(0.1) * 1000.0) as u64).max(1);
+    let cooldown_down_ms = ((stage.slo.cooldown_down_s.unwrap_or(5.0) * 1000.0) as u64).max(1);
+    let (fast_tick, idle_tick) = tick_periods();
 
-    let in_endpoint  = make_pull_endpoint(&stage.input);
-    // One endpoint per out-edge, index-aligned with `output_edges` and with
-    // the stage's successors. An in-proc handle wins when present; otherwise
-    // the worker connects a PUSH socket to the endpoint.
-    let out_endpoints: Vec<String> = stage.outputs.iter()
-        .map(|o| make_push_endpoint(o))
-        .collect();
+    let in_endpoint = stage.input.clone();
+    let out_endpoints: Vec<String> = stage.outputs.clone();
     let n_outputs = out_endpoints.len().max(output_edges.len());
 
     // Resolve this stage's out-edges for one replica: in-proc queue handle
     // where we have one, zmq endpoint otherwise.
-    let build_output_specs = |replica_idx: usize| -> Vec<OutputSpec> {
+    let build_output_specs = |replica_idx: usize| -> Result<Vec<OutputSpec>, crate::spsc::OwnershipError> {
         (0..n_outputs)
-            .map(|i| match output_edges.get(i).and_then(|src| src.for_replica(replica_idx)) {
-                Some(edge) => OutputSpec::Queue(edge),
-                None => OutputSpec::Zmq(out_endpoints.get(i).cloned().unwrap_or_default()),
+            .map(|i| {
+                let target = output_targets.get(i)
+                    .cloned()
+                    .unwrap_or_else(|| format!("output-{i}"));
+                match output_edges.get(i) {
+                Some(source) => match source.try_for_replica(replica_idx, topology_generation)? {
+                Some(edge) => Ok({
+                    let counter = physical_transfers.edge(
+                        &stage.name, &target, edge.transport_name(), topology_generation,
+                    );
+                    OutputSpec::Queue { edge, counter }
+                }),
+                None => Ok(OutputSpec::Zmq {
+                    addr: out_endpoints.get(i).cloned().unwrap_or_default(),
+                    counter: physical_transfers.edge(
+                        &stage.name,
+                        &target,
+                        "zmq",
+                        topology_generation,
+                    ),
+                }),
+                },
+                None => Ok(OutputSpec::Zmq {
+                    addr: out_endpoints.get(i).cloned().unwrap_or_default(),
+                    counter: physical_transfers.edge(
+                        &stage.name,
+                        &target,
+                        "zmq",
+                        topology_generation,
+                    ),
+                }),
+                }
             })
-            .collect()
+            .collect::<Result<Vec<_>, _>>()
+    };
+    let acquire_worker_io = |replica_idx: usize| {
+        let outputs = build_output_specs(replica_idx)?;
+        let input = input_edge.try_for_replica(replica_idx, topology_generation)?;
+        Ok::<_, crate::spsc::OwnershipError>((outputs, input))
     };
 
-    // The logical stages this physical stage runs: one for an ordinary stage,
-    // N for a fused one. Everything below is per-half, so fusion adds no
-    // special case to the scaling logic — only to how many components a
-    // replica instantiates.
-    let halves = stage.halves();
+    // The components this physical stage loads: one for an ordinary stage, N
+    // for a host-chained fused one, one for a composed fused one. Everything
+    // below is per-component, so fusion adds no special case to the scaling
+    // logic — only to how many components a replica instantiates.
+    let halves = stage.components();
     info!(log, "loading components",
           stage = stage.name,
           halves = halves.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>().join(" -> "),
@@ -218,73 +515,57 @@ pub(crate) fn run_autoscaler_loop(
     //   spawn, so cold-start measurement includes Cranelift compile time.
     // `worker_chain`: the (logical name, InstancePre) list every worker
     //   instantiates from. Empty until the deferred JIT compile happens.
-    let jit_deferred = compile_mode == "jit";
-    let mut worker_chain: WorkerChain = Vec::new();
+    let mut worker_chain: WorkerChain = prepared_chain.unwrap_or_default();
+    let jit_deferred = compile_mode == "jit" && worker_chain.is_empty();
 
     if jit_deferred {
         info!(log, "autoscaler ready (JIT: compilation deferred to cold-start)",
               stage = stage.name,
-              max_rep = stage.slo.max_replicas,
-              min_rep = stage.slo.min_replicas);
+              max_rep = boot.max,
+              min_rep = boot.min);
     } else {
         // AOT or startup-JIT: compile/load now, before the loop.
-        for (idx, (logical_name, wasm_path)) in halves.iter().enumerate() {
-            let (component, compile_ms, mode) = load_component(&engine, wasm_path, &log);
+        if worker_chain.is_empty() {
+        for (logical_name, wasm_path) in halves.iter() {
+            let (component, compile_ms, mode) = match load_component(
+                &engine,
+                wasm_path,
+                &compile_mode,
+                &engine_settings,
+                &log,
+            ) {
+                Ok(loaded) => loaded,
+                Err(error) => {
+                    error!(log, "component load failed", stage = logical_name, err = error);
+                    crate::telemetry::fail_run(
+                        &telemetry,
+                        logical_name,
+                        "component.load",
+                        error.to_string(),
+                    );
+                    return;
+                }
+            };
             let linker = new_linker(&engine, &log);
 
             let t_pre = Instant::now();
-            let instance_pre = linker
-                .instantiate_pre(&component)
-                .expect("Failed to create component InstancePre");
+            let instance_pre = match linker.instantiate_pre(&component) {
+                Ok(instance) => instance,
+                Err(error) => {
+                    crate::telemetry::fail_run(
+                        &telemetry,
+                        logical_name,
+                        "component.link",
+                        error.to_string(),
+                    );
+                    return;
+                }
+            };
             let instantiate_pre_ms = t_pre.elapsed().as_secs_f64() * 1000.0;
             info!(log, "instance_pre ready",
                   stage = logical_name,
                   mode = mode,
                   instantiate_pre_ms = format!("{:.3}", instantiate_pre_ms));
-
-            // ── Warmup instantiate ────────────────────────────────────────────
-            // The first `instance_pre.instantiate(&mut store)` in a process is
-            // significantly slower than subsequent ones because of one-time
-            // Wasmtime engine setup (Cranelift relocation patching, pool
-            // first-slot mmap + page-fault, signal handler install, etc.) plus
-            // first-call WASI context construction.
-            //
-            // We do that throwaway instantiation here, at autoscaler startup,
-            // before any user-facing cold start. The cost (~0.5 ms on first
-            // stage, ~0.05 ms on subsequent stages) is shifted out of the
-            // measured cold_start_ms window and into agent boot time. Only the
-            // first half pays it: the effect is per-engine, not per-component.
-            //
-            // The `Store` is dropped at end of scope, returning its pool slot.
-            // The dropped instance has no side effects — no events processed,
-            // no sockets touched, no exports called. Pure init/teardown.
-            if idx == 0 {
-                let t_warm = Instant::now();
-                let host_state = HostState {
-                    table: ResourceTable::new(),
-                    wasi:  WasiCtxBuilder::new().build(),
-                    http:  WasiHttpCtx::new(),
-                    limits: crate::host::default_store_limits(),
-                };
-                let mut warmup_store = Store::new(&engine, host_state);
-                warmup_store.limiter(|s| &mut s.limits);
-                match instance_pre.instantiate(&mut warmup_store) {
-                    Ok(_inst) => {
-                        let warmup_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
-                        info!(log, "wasmtime warmup complete",
-                              stage = stage.name,
-                              warmup_ms = format!("{:.3}", warmup_ms));
-                    }
-                    Err(e) => {
-                        // Non-fatal: if warmup fails, the real first worker will
-                        // surface the same error. Don't abort agent startup over
-                        // an instrumentation step.
-                        warn!(log, "wasmtime warmup failed (continuing)",
-                              stage = stage.name,
-                              err = e);
-                    }
-                }
-            }
 
             let init_action = if mode == "aot" { "init_aot" } else { "init_jit" };
             record_event(
@@ -293,98 +574,142 @@ pub(crate) fn run_autoscaler_loop(
             );
             worker_chain.push((logical_name.clone(), Arc::new(instance_pre)));
         }
+        } else {
+            info!(log, "using transaction-prepared component chain",
+                  stage = stage.name, halves = worker_chain.len());
+        }
 
         info!(log, "autoscaler ready",
               stage = stage.name,
-              max_rep = stage.slo.max_replicas,
-              min_rep = stage.slo.min_replicas,
-              queue_up = stage.slo.queue_up.unwrap_or(50.0),
+              max_rep = boot.max,
+              min_rep = boot.min,
+              queue_up = boot.queue_up,
               queue_down = stage.slo.queue_down.unwrap_or(0.0));
     }
 
     // Deferred-JIT compile of every half. Called from the spawn paths so the
     // cost lands inside the measured cold-start window, exactly as before.
-    let compile_chain_now = |chain: &mut WorkerChain| {
+    let compile_chain_now = |chain: &mut WorkerChain| -> anyhow::Result<()> {
         for (logical_name, wasm_path) in halves.iter() {
             let linker = new_linker(&engine, &log);
             let (ip, cm, ipm) =
-                jit_compile_and_instantiate(&engine, wasm_path, linker, &log);
+                jit_compile_and_instantiate(&engine, wasm_path, linker, &log)?;
             record_event(&telemetry, test_start, &stage.name, "init_jit",
                          0, None, Some(cm), Some(ipm));
             chain.push((logical_name.clone(), Arc::new(ip)));
         }
+        Ok(())
     };
 
-    let zmq_ctx = zmq::Context::new();
-    let ctrl_socket = zmq_ctx.socket(zmq::REQ).expect("ctrl REQ socket");
-    ctrl_socket.set_rcvtimeo(10).ok();
-    ctrl_socket.set_sndtimeo(10).ok();
-    ctrl_socket
-        .connect(&format!("tcp://127.0.0.1:{}", ctrl_port))
-        .expect("connect ctrl");
+    let needs_zmq_ctrl = !input_edge.is_some();
+    let needs_zmq_worker = !input_edge.is_some() || output_edges.len() < n_outputs;
 
-    // Pre-warmed context handed off to every worker we spawn from this
-    // autoscaler. libzmq spawns the context's I/O thread lazily on the
-    // first `ctx.socket()` call, and on a busy agent process the kernel
-    // scheduler can take 5-10 ms to actually run that newly-pthread_created
-    // I/O thread. Without pre-warming, that cost lands inside the worker's
-    // cold-start measurement window and produces the per-pipeline-topology
-    // first-stage-tax we chased through ph_push_socket_ms.
-    //
-    // We create the context here (on the autoscaler thread, well before
-    // any cold-start spawn decision is taken) and trigger I/O thread
-    // creation by allocating and immediately dropping a throwaway PUSH
-    // socket. The cost lands on the autoscaler's startup, where it does
-    // not contaminate any measurement. We then clone the warm context
-    // into each worker; libzmq contexts are reference-counted (Arc), so
-    // sockets allocated by different workers from clones share the same
-    // I/O thread but otherwise operate independently. With max_replicas
-    // = 4 per stage and modest per-event traffic, one I/O thread per
-    // stage is comfortably within libzmq's throughput envelope.
-    let worker_ctx = zmq::Context::new();
-    {
-        let _warm = worker_ctx.socket(zmq::PUSH)
+    let mut ctrl_client = if needs_zmq_ctrl {
+        let zmq_ctx = zmq::Context::new();
+        let ctrl_endpoint = format!("tcp://127.0.0.1:{}", ctrl_port);
+        match CtrlClient::new(&zmq_ctx, &ctrl_endpoint, 10) {
+            Ok(client) => Some(client),
+            Err(error) => {
+                crate::telemetry::fail_run(
+                    &telemetry,
+                    &stage.name,
+                    "dispatcher.control.connect",
+                    error.to_string(),
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    // Only allocate and warm a libzmq context when this stage actually touches
+    // at least one ZMQ input or output edge. Pure in-process runs spawn zero
+    // libzmq I/O threads.
+    let worker_ctx = if needs_zmq_worker {
+        let ctx = zmq::Context::new();
+        let _warm = ctx
+            .socket(zmq::PUSH)
             .expect("warm-up PUSH socket creation failed");
+        Some(ctx)
+    } else {
+        None
+    };
+
+    if startup_target == 0 {
+        stage_ready.store(true, Ordering::Release);
+        info!(log, "stage startup ready", stage = stage.name, initialized_replicas = 0);
     }
 
-    let last_active_ts = Arc::new(AtomicU64::new(
-        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
-    ));
-    let avg_latency_us = Arc::new(AtomicU64::new(100));
-
     let mut workers: Vec<WorkerHandle> = Vec::new();
-    // Free replica indices. Popped (lowest first) at spawn, reclaimed when a
-    // worker's `done` flag confirms its thread has fully exited. `workers.len()`
-    // must NOT be used as the index: after a drain+respawn it collides with a
-    // still-live worker's index, which on the SPSC mesh path puts two consumers
-    // on one ring (UB) and on the zmq path merges two workers' hop labels.
-    let mut free_indices: std::collections::BTreeSet<usize> = (0..max_rep).collect();
-    // Monotonic tick counter, for decimating time-series samples below.
-    let mut tick: u64 = 0;
-    // This loop's private view of the stage's timing counters. Private because
-    // the collector reads the same block on its own cadence for the live stats;
-    // each holds its own cursor so neither consumes the other's samples.
+    let mut free_indices: std::collections::BTreeSet<usize> = (0..boot.max).collect();
+    let mut index_hwm = boot.max;
+    let mut last_params = (boot.min, boot.max, boot.queue_up.to_bits());
+    let mut last_iter = Instant::now();
+    let mut last_sample = Instant::now();
+    let mut last_slo_warn: Option<Instant> = None;
+    let mut tick_period = fast_tick;
     let mut timing_cursor = TimingCursor::default();
-    let mut up_votes: u32 = 0;
-    let mut down_votes: u32 = 0;
-    let mut ticks_since_spawn: u32 = u32::MAX;
-    // Spawn floor for the first moments of this stage's life, cleared once
-    // reached. A morph-spawned stage uses it to come up at `R_ab` without
-    // permanently raising `min_replicas` — the autoscaler must stay free to
-    // trim back down once the deleted edge overhead stops showing up.
-    let mut warmup_target: usize = initial_replicas.min(max_rep);
-    // Index into telemetry.scaling_events of the most-recently recorded
-    // cold_start event whose cold_start_ms is still None.  We back-fill it
-    // once the worker's first refill message arrives via the dispatcher metrics
-    // poll (usually within a few ticks).  None means no pending back-fill.
-    let mut pending_cs_event_idx: Option<usize> = None;
+    let mut votes = RegulatorVotes::default();
+    let mut ms_since_spawn: u64 = u64::MAX;
+    let mut warmup_target: usize = initial_replicas.min(boot.max);
+    let mut has_pending_cs_backfill = false;
 
     loop {
-        std::thread::sleep(Duration::from_millis(TICK_MS));
-        tick = tick.wrapping_add(1);
-        workers.retain(|w| {
-            if w.done.load(Ordering::Relaxed) {
-                free_indices.insert(w.replica_idx);
+        std::thread::sleep(tick_period);
+
+        let now = Instant::now();
+        let elapsed_ms = now.saturating_duration_since(last_iter).as_millis() as u64;
+        last_iter = now;
+        ms_since_spawn = ms_since_spawn.saturating_add(elapsed_ms);
+        tick_period = fast_tick;
+
+        let crate::scaling::ScalingSnapshot { min: min_rep, max: max_rep, queue_up } =
+            scaling.snapshot();
+        if (min_rep, max_rep, queue_up.to_bits()) != last_params {
+            info!(
+                log,
+                "scaling params changed",
+                stage = stage.name,
+                min_rep = min_rep,
+                max_rep = max_rep,
+                queue_up = format!("{queue_up}")
+            );
+            last_params = (min_rep, max_rep, queue_up.to_bits());
+        }
+        if max_rep > index_hwm {
+            free_indices.extend(index_hwm..max_rep);
+            index_hwm = max_rep;
+        }
+
+        if let Some(worker) = workers.iter().find(|worker| worker.startup_failed()) {
+            crate::telemetry::fail_run(
+                &telemetry,
+                &stage.name,
+                "worker.startup",
+                format!(
+                    "replica {} exited before initialization completed",
+                    worker.replica_idx
+                ),
+            );
+            break;
+        }
+
+        workers.retain_mut(|w| {
+            if w.is_finished() {
+                let replica_idx = w.replica_idx;
+                if w.join_finished().is_err() {
+                    error!(log, "worker thread panicked", stage = stage.name, replica = replica_idx);
+                    crate::telemetry::fail_run(
+                        &telemetry,
+                        &stage.name,
+                        "worker.join",
+                        format!("replica {replica_idx} panicked"),
+                    );
+                }
+                // Reclaim only after join proves the old owner has completely
+                // terminated and dropped all queue handles.
+                free_indices.insert(replica_idx);
                 false
             } else {
                 true
@@ -392,7 +717,14 @@ pub(crate) fn run_autoscaler_loop(
         });
         let current = workers.len();
         live_replicas.store(current, Ordering::Relaxed);
-        ticks_since_spawn = ticks_since_spawn.saturating_add(1);
+        if !stage_ready.load(Ordering::Acquire)
+            && workers.iter().filter(|worker| worker.is_ready()).count() >= startup_target
+        {
+            stage_ready.store(true, Ordering::Release);
+            info!(log, "stage startup ready",
+                  stage = stage.name,
+                  initialized_replicas = startup_target);
+        }
         if current >= warmup_target { warmup_target = 0; }
 
         // ── Stop (morph teardown) ────────────────────────────────────────────
@@ -405,12 +737,32 @@ pub(crate) fn run_autoscaler_loop(
         // Checked before the queue-depth fetch, which `continue`s when a
         // dispatcher is unreachable — a stopping stage must not be able to get
         // stuck behind that.
-        if stop.load(Ordering::Relaxed) {
+        let global_shutdown = crate::supervisor::SHUTDOWN.load(Ordering::Acquire);
+        if global_shutdown {
+            // A failure in any owned component cancels every stage. Publish the
+            // same hard-stop flag workers observe during transactional
+            // retirement before evaluating any spawn branch below.
+            stop.store(true, Ordering::Release);
+        }
+        if shutdown_requires_drain(stop.load(Ordering::Acquire), global_shutdown) {
             for w in workers.iter() {
                 w.drain_flag.store(true, Ordering::Relaxed);
             }
             if workers.is_empty() {
                 live_replicas.store(0, Ordering::Relaxed);
+                // `join_finished` synchronizes with the worker's final
+                // `TimingAccum::flush_into`, so this read cannot miss the
+                // residual (< threshold / < sample interval) window. Without
+                // it, short successful runs reported zero timing samples.
+                if let Ok(mut tel) = telemetry.lock() {
+                    append_stage_timing(
+                        &mut timing_cursor,
+                        &timing,
+                        &mut tel,
+                        &stage.name,
+                        input_edge.is_some(),
+                    );
+                }
                 info!(log, "autoscaler stopped (all replicas drained)", stage = stage.name);
                 return;
             }
@@ -425,45 +777,82 @@ pub(crate) fn run_autoscaler_loop(
         let (qd, dispatcher_metrics) = if input_edge.is_some() {
             (input_edge.len() as f64, None)
         } else {
-            match fetch_dispatcher_metrics(&ctrl_socket) {
+            let client = ctrl_client.as_mut().expect("ctrl_client present for zmq stage");
+            match fetch_dispatcher_metrics(client) {
                 Some(m) => (m.queue_depth, Some(m)),
-                None    => continue,
+                None => {
+                    if client
+                        .failure_duration()
+                        .is_some_and(|duration| duration >= DISPATCHER_CONTROL_FAILURE_LIMIT)
+                    {
+                        crate::telemetry::fail_run(
+                            &telemetry,
+                            &stage.name,
+                            "dispatcher.control.unavailable",
+                            format!(
+                                "dispatcher control endpoint {} failed for at least {} ms ({} consecutive failures)",
+                                client.endpoint(),
+                                DISPATCHER_CONTROL_FAILURE_LIMIT.as_millis(),
+                                client.consecutive_failures(),
+                            ),
+                        );
+                        break;
+                    }
+                    continue;
+                }
             }
         };
         live_queue_depth.store(qd as u64, Ordering::Relaxed);
+        let output_pressure = output_backpressure(&output_edges, n_outputs);
 
         if let Some(metrics) = dispatcher_metrics.as_ref() {
-        if !metrics.worker_samples.is_empty() {
-            if let Ok(mut tel) = telemetry.try_lock() {
-                for (total, serde) in &metrics.worker_samples {
-                    tel.total_us_samples
-                        .entry(stage.name.clone())
-                        .or_default()
-                        .push(*total);
-                    tel.serde_us_samples
-                        .entry(stage.name.clone())
-                        .or_default()
-                        .push(*serde);
-                }
-                // Back-fill cold_start_ms into the pending cold_start event
-                // once the worker's first refill message has propagated back.
-                if let Some(idx) = pending_cs_event_idx {
-                    if let Some(cs_ms) = metrics.cold_start_ms_seen.first().copied() {
-                        if let Some(ev) = tel.scaling_events.get_mut(idx) {
-                            ev.cold_start_ms = Some(cs_ms);
+            if !metrics.worker_samples.is_empty() || (has_pending_cs_backfill && !metrics.cold_start_ms_seen.is_empty()) {
+                let guard = if has_pending_cs_backfill && !metrics.cold_start_ms_seen.is_empty() {
+                    telemetry.lock().ok()
+                } else {
+                    telemetry.try_lock().ok()
+                };
+                if let Some(mut tel) = guard {
+                    for (total, serde) in &metrics.worker_samples {
+                        push_bounded(
+                            tel.total_us_samples.entry(stage.name.clone()).or_default(),
+                            SERIES_SAMPLE_CAP,
+                            *total,
+                        );
+                        push_bounded(
+                            tel.serde_us_samples.entry(stage.name.clone()).or_default(),
+                            SERIES_SAMPLE_CAP,
+                            *serde,
+                        );
+                    }
+                    if has_pending_cs_backfill {
+                        if let Some(cs_ms) = metrics.cold_start_ms_seen.first().copied() {
+                            if let Some(ev) = tel.scaling_events.iter_mut().rev().find(|e| {
+                                e.stage == stage.name
+                                    && e.action == "cold_start"
+                                    && e.cold_start_ms.is_none()
+                            }) {
+                                ev.cold_start_ms = Some(cs_ms);
+                            }
+                            has_pending_cs_backfill = false;
                         }
-                        pending_cs_event_idx = None;
                     }
                 }
             }
         }
-        }
 
-        // Queue-depth time series — recorded for BOTH transports every 50th
-        // tick (~50 ms). Previously this lived inside the dispatcher-metrics
+        // Queue-depth time series — recorded for BOTH transports every
+        // SAMPLE_INTERVAL. Previously this lived inside the dispatcher-metrics
         // block above, so in-proc stages (dispatcher_metrics == None) produced
         // an empty queue_depth block in the summary and nothing to plot.
-        if tick % 50 == 0 {
+        //
+        // Paced by elapsed time rather than by a tick count, so the series
+        // keeps its ~50 ms cadence whatever the tick is doing. On the idle
+        // tick the samples land on the tick boundary just past 50 ms, so the
+        // effective cadence is the idle period rounded up — the series is a
+        // diagnostic, and that is well inside its useful resolution.
+        if now.saturating_duration_since(last_sample) >= SAMPLE_INTERVAL {
+            last_sample = now;
             // Worker timing (D7). On the zmq path the block above already
             // pushed per-event samples forwarded by the dispatcher; here the
             // SAME maps are fed from the stage's shared counters, which exist
@@ -479,215 +868,251 @@ pub(crate) fn run_autoscaler_loop(
             // enough for the percentiles to mean something.
             if let Ok(mut tel) = telemetry.try_lock() {
                 let t_s = test_start.elapsed().as_secs_f64();
-                tel.queue_depth_samples
-                    .entry(stage.name.clone())
-                    .or_default()
-                    .push((round3(t_s), qd as u64));
+                push_bounded(
+                    tel.queue_depth_samples.entry(stage.name.clone()).or_default(),
+                    SERIES_SAMPLE_CAP,
+                    (round3(t_s), qd as u64),
+                );
+                push_bounded(
+                    tel.output_backpressure_samples
+                        .entry(stage.name.clone()).or_default(),
+                    SERIES_SAMPLE_CAP,
+                    (round3(t_s), output_pressure),
+                );
 
                 // Advanced INSIDE the guard: the cursor consumes the window it
                 // reads, so advancing before a `try_lock` that then fails would
                 // discard that window's timing outright rather than merely
                 // deferring it.
-                let timing_delta = if dispatcher_metrics.is_none() {
-                    timing_cursor.advance(&timing)
-                } else {
-                    None
-                };
-                if let Some(d) = timing_delta {
-                    tel.total_us_samples
-                        .entry(stage.name.clone())
-                        .or_default()
-                        .push(d.total_ns_per_event);
-                    tel.serde_us_samples
-                        .entry(stage.name.clone())
-                        .or_default()
-                        .push(d.serde_ns_per_event);
-                }
+                // Shared counters carry the input/output partition on every
+                // transport. ZMQ still supplies its legacy per-event
+                // total/serde samples via dispatcher metrics, so avoid
+                // duplicating those two series while retaining the new ones.
+                append_stage_timing(
+                    &mut timing_cursor,
+                    &timing,
+                    &mut tel,
+                    &stage.name,
+                    dispatcher_metrics.is_none(),
+                );
             }
         }
 
-        // ── EOS finishing gate (M0 barrier, see eos.rs) ─────────────────────
-        // Once every expected upstream marker has been reported, drain the
-        // whole stage: raise every replica's drain flag and stop scaling. On
-        // the zmq path, wait for the dispatcher's buffer to empty first —
-        // drained workers stop taking credits, so anything still queued there
-        // would strand. (In-proc queues drain THROUGH the workers' residue
-        // path, so no such wait is needed.) These drains are shutdown, not
-        // scaling — deliberately not recorded as scaling events.
         if barrier.all_markers_seen() && !barrier.is_finishing() {
             let dispatcher_empty = input_edge.is_some() || qd <= 0.0;
-            if dispatcher_empty && barrier.begin_finishing() {
-                info!(log, "EOS barrier complete; draining all replicas",
-                      stage = stage.name, live = workers.len());
-                for w in workers.iter() {
-                    w.drain_flag.store(true, Ordering::Relaxed);
+            if dispatcher_empty {
+                let (won, immediate_marker) = barrier.begin_finishing();
+                if won {
+                    info!(
+                        log,
+                        "EOS barrier complete; draining all replicas",
+                        stage = stage.name,
+                        live = workers.len()
+                    );
+                    for w in workers.iter() {
+                        w.drain_flag.store(true, Ordering::Relaxed);
+                    }
+                    if let Some(marker) = immediate_marker {
+                        info!(
+                            log,
+                            "stage had 0 live replicas on EOS; forwarding marker directly",
+                            stage = stage.name
+                        );
+                        let marker = crate::eos::stamp_completed_stage(
+                            &marker,
+                            stage.terminal_logical_name(),
+                        )
+                        .unwrap_or(marker);
+                        let idx = free_indices.first().copied().unwrap_or(0);
+                        match build_output_specs(idx) {
+                            Ok(specs) => {
+                                if !forward_eos_direct(specs, worker_ctx.clone(), marker) {
+                                    crate::telemetry::fail_run(
+                                        &telemetry,
+                                        &stage.name,
+                                        "send.control",
+                                        "direct EOS marker forward failed".to_string(),
+                                    );
+                                    break;
+                                }
+                            }
+                            Err(error) => {
+                                crate::telemetry::fail_run(
+                                    &telemetry,
+                                    &stage.name,
+                                    "send.control",
+                                    format!("direct EOS output acquisition failed: {error}"),
+                                );
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
         if barrier.is_finishing() {
-            // No spawns or scaling while finishing; keep ticking so the
-            // retain() above reaps exiting workers (and frees indices).
             continue;
         }
 
         if current > max_rep {
-            warn!(log, "invariant breach: current > max_rep, draining surplus",
-                  current = current,
-                  max_rep = max_rep);
+            let mut newly_drained = 0usize;
             for w in workers.iter().take(current - max_rep) {
-                w.drain_flag.store(true, Ordering::Relaxed);
+                if !w.drain_flag.swap(true, Ordering::Relaxed) {
+                    newly_drained += 1;
+                }
             }
-            up_votes = 0;
+            if newly_drained > 0 {
+                warn!(
+                    log,
+                    "current > max_rep, draining surplus",
+                    current = current,
+                    max_rep = max_rep,
+                    draining = newly_drained
+                );
+            }
+            votes.up_ms = 0;
             continue;
         }
 
-        if qd > queue_up {
-            up_votes = up_votes.saturating_add(1);
-            down_votes = 0;
-        } else if qd <= queue_down {
-            down_votes = down_votes.saturating_add(1);
-            up_votes = 0;
-        } else {
-            up_votes   = up_votes.saturating_sub(1);
-            down_votes = down_votes.saturating_sub(1);
-        }
-
-        if current == 0 && qd > 0.0 && current < max_rep {
-            let decision_ts = now_secs_f64();
-            // JIT: .wasm→.cwasm compilation happens here, AFTER decision_ts is
-            // captured, so the cold-start measurement includes compile time.
-            if worker_chain.is_empty() {
-                compile_chain_now(&mut worker_chain);
-            }
-            info!(log, "cold start: spawning replica",
-                  qd = format!("{:.0}", qd),
-                  max_rep = max_rep);
-            let replica_idx = match free_indices.pop_first() {
-                Some(i) => i,
-                None => {
-                    // All max_rep indices are held by live or still-draining
-                    // workers; retry next tick once one is reclaimed.
-                    warn!(log, "no free replica index; deferring spawn", live = workers.len());
-                    continue;
-                }
-            };
-            workers.push(spawn_worker(
-                &stage, replica_idx, &in_endpoint,
-                build_output_specs(replica_idx),
-                input_edge.for_replica(replica_idx),
-                credit_window,
-                &engine, &worker_chain,
-                &last_active_ts, &avg_latency_us,
-                decision_ts,
-                worker_ctx.clone(),
-                event_format.clone(),
-                barrier.clone(),
-                stop.clone(),
-                timing.clone(),
-                log.with_component(&format!("worker/{}", stage.name)),
-            ));
+        let entered_output_suppression = votes.observe(
+            regulator_signal(qd, queue_up, queue_down, current, output_pressure == Some(true)),
+            elapsed_ms,
+        );
+        if entered_output_suppression {
             if let Ok(mut tel) = telemetry.lock() {
-                pending_cs_event_idx = Some(tel.scaling_events.len());
-                tel.scaling_events.push(ScalingEvent {
-                    t_s:                test_start.elapsed().as_secs_f64(),
-                    stage:              stage.name.clone(),
-                    action:             "cold_start".to_string(),
-                    new_count:          workers.len(),
-                    cold_start_ms:      None,
-                    compile_ms:         None,
-                    instantiate_pre_ms: None,
-                });
+                *tel.output_backpressure_suppressions
+                    .entry(stage.name.clone())
+                    .or_default() += 1;
             }
-            ticks_since_spawn = 0;
-            up_votes = 0;
-            continue;
+            info!(
+                log,
+                "scale up suppressed by downstream backpressure",
+                stage = stage.name,
+                qd = format!("{:.0}", qd),
+                current = current
+            );
         }
 
-        // Below the spawn floor: `min_replicas`, or the (higher, transient)
-        // warm-up target a morph-spawned stage comes up at.
+        // Unified spawn trigger: cold-start, below-floor, or sustained scale-up.
         let spawn_floor = min_rep.max(warmup_target);
-        if current < spawn_floor {
-            let decision_ts = now_secs_f64();
-            if worker_chain.is_empty() {
-                compile_chain_now(&mut worker_chain);
-            }
-            info!(log, "below min: spawning replica",
-                  current = current, min_rep = min_rep, floor = spawn_floor);
-            let replica_idx = match free_indices.pop_first() {
-                Some(i) => i,
-                None => {
-                    // All max_rep indices are held by live or still-draining
-                    // workers; retry next tick once one is reclaimed.
-                    warn!(log, "no free replica index; deferring spawn", live = workers.len());
-                    continue;
-                }
-            };
-            workers.push(spawn_worker(
-                &stage, replica_idx, &in_endpoint,
-                build_output_specs(replica_idx),
-                input_edge.for_replica(replica_idx),
-                credit_window,
-                &engine, &worker_chain,
-                &last_active_ts, &avg_latency_us,
-                decision_ts,
-                worker_ctx.clone(),
-                event_format.clone(),
-                barrier.clone(),
-                stop.clone(),
-                timing.clone(),
-                log.with_component(&format!("worker/{}", stage.name)),
-            ));
-            record_event(&telemetry, test_start, &stage.name, "spawn",
-                         workers.len(), None, None, None);
-            ticks_since_spawn = 0;
-            continue;
-        }
-
-        if up_votes >= cooldown_up_ticks
-            && ticks_since_spawn >= SPAWN_SETTLE_TICKS
+        let spawn_reason: Option<&'static str> = if current == 0 && qd > 0.0 && current < max_rep {
+            Some("cold_start")
+        } else if current < spawn_floor {
+            Some("below_floor")
+        } else if votes.up_ms >= cooldown_up_ms
+            && ms_since_spawn >= SPAWN_SETTLE_MS
             && current < max_rep
         {
-            let decision_ts = now_secs_f64();
+            Some("scale_up")
+        } else {
+            None
+        };
+
+        if let Some(reason) = spawn_reason {
+            let decision_ts = epico_logger::wall_now();
             if worker_chain.is_empty() {
-                compile_chain_now(&mut worker_chain);
+                if let Err(error) = compile_chain_now(&mut worker_chain) {
+                    crate::telemetry::fail_run(
+                        &telemetry,
+                        &stage.name,
+                        "component.jit_prepare",
+                        error.to_string(),
+                    );
+                    break;
+                }
             }
-            info!(log, "scale up",
-                  qd = format!("{:.0}", qd),
-                  current = current,
-                  new = (current + 1),
-                  max_rep = max_rep);
-            let replica_idx = match free_indices.pop_first() {
-                Some(i) => i,
-                None => {
-                    // All max_rep indices are held by live or still-draining
-                    // workers; retry next tick once one is reclaimed.
-                    warn!(log, "no free replica index; deferring spawn", live = workers.len());
-                    continue;
+            match reason {
+                "cold_start" => info!(
+                    log,
+                    "cold start: spawning replica",
+                    qd = format!("{:.0}", qd),
+                    max_rep = max_rep
+                ),
+                "below_floor" => info!(
+                    log,
+                    "below min: spawning replica",
+                    current = current,
+                    min_rep = min_rep,
+                    floor = spawn_floor
+                ),
+                _ => info!(
+                    log,
+                    "scale up",
+                    qd = format!("{:.0}", qd),
+                    current = current,
+                    new = (current + 1),
+                    max_rep = max_rep
+                ),
+            }
+            let Some(replica_idx) = free_indices.pop_first() else {
+                warn!(log, "no free replica index; deferring spawn", live = workers.len());
+                continue;
+            };
+            let (worker_outputs, worker_input) = match acquire_worker_io(replica_idx) {
+                Ok(io) => io,
+                Err(error) => {
+                    free_indices.insert(replica_idx);
+                    crate::telemetry::fail_run(
+                        &telemetry,
+                        &stage.name,
+                        "worker.queue_ownership",
+                        error.to_string(),
+                    );
+                    break;
                 }
             };
-            workers.push(spawn_worker(
-                &stage, replica_idx, &in_endpoint,
-                build_output_specs(replica_idx),
-                input_edge.for_replica(replica_idx),
+            workers.push(spawn_worker(WorkerSpawnArgs {
+                stage: &stage,
+                replica_idx,
+                in_endpoint: &in_endpoint,
+                output_specs: worker_outputs,
+                input_edge: worker_input,
                 credit_window,
-                &engine, &worker_chain,
-                &last_active_ts, &avg_latency_us,
+                engine: &engine,
+                chain: &worker_chain,
                 decision_ts,
-                worker_ctx.clone(),
-                event_format.clone(),
-                barrier.clone(),
-                stop.clone(),
-                timing.clone(),
-                log.with_component(&format!("worker/{}", stage.name)),
-            ));
-            record_event(&telemetry, test_start, &stage.name, "spawn",
-                         workers.len(), None, None, None);
-            ticks_since_spawn = 0;
-            up_votes = 0;
+                worker_ctx: worker_ctx.clone(),
+                event_format: event_format.clone(),
+                barrier: barrier.clone(),
+                stage_stop: stop.clone(),
+                timing: timing.clone(),
+                telemetry: telemetry.clone(),
+                log: log.with_component(&format!("worker/{}", stage.name)),
+            }));
+            if reason == "cold_start" {
+                if let Ok(mut tel) = telemetry.lock() {
+                    tel.push_scaling_event(ScalingEvent {
+                        t_s: test_start.elapsed().as_secs_f64(),
+                        stage: stage.name.clone(),
+                        action: "cold_start".to_string(),
+                        new_count: workers.len(),
+                        cold_start_ms: None,
+                        compile_ms: None,
+                        instantiate_pre_ms: None,
+                    });
+                    has_pending_cs_backfill = true;
+                }
+                votes.up_ms = 0;
+            } else {
+                record_event(
+                    &telemetry,
+                    test_start,
+                    &stage.name,
+                    "spawn",
+                    workers.len(),
+                    None,
+                    None,
+                    None,
+                );
+                if reason == "scale_up" {
+                    votes.up_ms = 0;
+                }
+            }
+            ms_since_spawn = 0;
             continue;
         }
 
-        if down_votes >= cooldown_down_ticks && current > min_rep {
+        if votes.down_ms >= cooldown_down_ms && current > min_rep {
             let mut drained = false;
             for w in workers.iter() {
                 if !w.drain_flag.load(Ordering::Relaxed) {
@@ -704,17 +1129,105 @@ pub(crate) fn run_autoscaler_loop(
                 record_event(&telemetry, test_start, &stage.name, "drain",
                              current.saturating_sub(1), None, None, None);
             }
-            down_votes = 0;
+            votes.down_ms = 0;
         }
 
         if qd > queue_up && current >= max_rep {
-            if up_votes == cooldown_up_ticks.saturating_sub(1) || up_votes == 0 {
+            // Rate-limited rather than throttled by an exact vote value: the
+            // old test only fired because votes advanced in units of one 1 ms
+            // tick, so it would have gone silent (or become chatty) the moment
+            // the tick changed.
+            let due = last_slo_warn
+                .map(|t| now.saturating_duration_since(t) >= SLO_WARN_INTERVAL)
+                .unwrap_or(true);
+            if due {
+                last_slo_warn = Some(now);
                 warn!(log, "SLO breach: queue depth at max replicas",
                       qd = format!("{:.0}", qd),
                       max_rep = max_rep);
             }
         }
+
+        // ── Tick backoff (IMPROVEMENTS.md 1.1) ──────────────────────────────
+        // Reached only on the fall-through path: every branch above that acted
+        // on something has already `continue`d with `tick_period` still at
+        // `fast_tick`. So the question here is narrow — given that nothing
+        // happened this iteration, how finely does the next one need to look?
+        //
+        // The answer is set by the cooldown, not by the queue. A scaling
+        // decision does not fire on a reading; it fires on a reading that has
+        // held for `cooldown_*_s`. Sampling a 30 s scale-down window a
+        // thousand times a second does not make the decision any better or
+        // any earlier — the votes accumulate in elapsed milliseconds either
+        // way — it just costs 30,000 wakeups to learn what 1,500 would have
+        // said. So the tick is sized to put COOLDOWN_SAMPLES readings across
+        // whichever cooldown could actually fire, and when neither can fire,
+        // there is nothing to resolve at all.
+        //
+        // "Could actually fire" is meant literally: a stage pinned at
+        // `max_replicas` with a deep queue accumulates `up_votes` forever
+        // without ever being able to spend them, and that is precisely the
+        // state a saturated pipeline sits in for its whole run.
+        //
+        // `current == 0` is deliberately excluded from all of it. A stage with
+        // no replicas is waiting for its first event, so the poll period lands
+        // directly on the cold-start critical path — the one place where the
+        // extra wakeups are genuinely buying something. Retiring that last
+        // always-on poll needs the event-driven scale-up signal (a condvar on
+        // the queue) that IMPROVEMENTS.md 1.1 raises as its second option, and
+        // that is a bigger change than this one.
+        let can_scale_up   = current < max_rep;
+        let can_scale_down = current > min_rep;
+
+        // The cooldown this stage is currently accumulating toward, if any.
+        // Scale-up is checked first: it is the direction with the SLO on it,
+        // and its cooldown is normally the shorter of the two.
+        let live_cooldown_ms = if qd > queue_up
+            && can_scale_up
+            && output_pressure != Some(true)
+        {
+            Some(cooldown_up_ms)
+        } else if qd <= queue_down && can_scale_down {
+            Some(cooldown_down_ms)
+        } else {
+            None
+        };
+
+        if current > 0 && ms_since_spawn >= SPAWN_SETTLE_MS {
+            tick_period = match live_cooldown_ms {
+                // Nothing can fire from here: back all the way off.
+                None => idle_tick,
+                // Something can fire: tick fine enough to resolve it, but no
+                // finer. Clamped into [fast, idle] so a pathologically short
+                // cooldown still cannot spin faster than the configured floor.
+                Some(cd) => Duration::from_millis(
+                    (cd / COOLDOWN_SAMPLES)
+                        .clamp(fast_tick.as_millis() as u64, idle_tick.as_millis() as u64),
+                ),
+            };
+        }
     }
+
+    // Error-exit cleanup: never orphan live worker threads or queue handles.
+    stop.store(true, Ordering::Release);
+    for w in workers.iter() {
+        w.drain_flag.store(true, Ordering::Relaxed);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !workers.is_empty() && Instant::now() < deadline {
+        workers.retain_mut(|w| {
+            if w.is_finished() {
+                let _ = w.join_finished();
+                false
+            } else {
+                true
+            }
+        });
+        if !workers.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    live_replicas.store(workers.len(), Ordering::Relaxed);
 }
 
 struct DispatcherMetrics {
@@ -726,27 +1239,112 @@ struct DispatcherMetrics {
     cold_start_ms_seen: Vec<f64>,
 }
 
-fn fetch_dispatcher_metrics(ctrl: &zmq::Socket) -> Option<DispatcherMetrics> {
-    if ctrl.send("get_metrics", 0).is_err() {
-        let _ = ctrl.recv_bytes(zmq::DONTWAIT);
+/// Recoverable ZeroMQ REQ client. A REQ socket enters a strict send/receive
+/// state machine: after a receive timeout it cannot legally send the next
+/// request. Rebuilding the socket is therefore part of timeout recovery, not
+/// merely an optimization.
+struct CtrlClient {
+    context: zmq::Context,
+    endpoint: String,
+    timeout_ms: i32,
+    socket: zmq::Socket,
+    next_request_id: u64,
+    consecutive_failures: u64,
+    first_failure: Option<Instant>,
+}
+
+impl CtrlClient {
+    fn new(context: &zmq::Context, endpoint: &str, timeout_ms: i32) -> zmq::Result<Self> {
+        let socket = Self::connect(context, endpoint, timeout_ms)?;
+        Ok(Self {
+            context: context.clone(),
+            endpoint: endpoint.to_owned(),
+            timeout_ms,
+            socket,
+            next_request_id: 1,
+            consecutive_failures: 0,
+            first_failure: None,
+        })
+    }
+
+    fn connect(
+        context: &zmq::Context,
+        endpoint: &str,
+        timeout_ms: i32,
+    ) -> zmq::Result<zmq::Socket> {
+        let socket = context.socket(zmq::REQ)?;
+        socket.set_linger(0)?;
+        socket.set_rcvtimeo(timeout_ms)?;
+        socket.set_sndtimeo(timeout_ms)?;
+        socket.connect(endpoint)?;
+        Ok(socket)
+    }
+
+    fn note_failure(&mut self) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.first_failure.get_or_insert_with(Instant::now);
+        if let Ok(socket) = Self::connect(&self.context, &self.endpoint, self.timeout_ms) {
+            self.socket = socket;
+        }
+    }
+
+    fn note_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.first_failure = None;
+    }
+
+    fn failure_duration(&self) -> Option<Duration> {
+        self.first_failure.map(|started| started.elapsed())
+    }
+
+    fn consecutive_failures(&self) -> u64 {
+        self.consecutive_failures
+    }
+
+    fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+}
+
+fn fetch_dispatcher_metrics(ctrl: &mut CtrlClient) -> Option<DispatcherMetrics> {
+    let request_id = ctrl.next_request_id;
+    ctrl.next_request_id = ctrl.next_request_id.wrapping_add(1).max(1);
+    let request = serde_json::json!({
+        "version": 1,
+        "kind": "get_metrics",
+        "request_id": request_id,
+    });
+    if ctrl.socket.send(request.to_string().as_bytes(), 0).is_err() {
+        ctrl.note_failure();
         return None;
     }
-    let reply = match ctrl.recv_bytes(0) {
+    let reply = match ctrl.socket.recv_bytes(0) {
         Ok(r) => r,
         Err(_) => {
-            let _ = ctrl.recv_bytes(zmq::DONTWAIT);
+            ctrl.note_failure();
             return None;
         }
     };
     let json = match serde_json::from_slice::<serde_json::Value>(&reply) {
         Ok(v) => v,
-        Err(_) => return None,
+        Err(_) => {
+            ctrl.note_failure();
+            return None;
+        }
     };
+
+    if json.get("request_id").and_then(|value| value.as_u64()) != Some(request_id) {
+        ctrl.note_failure();
+        return None;
+    }
 
     let queue_depth = json.get("dispatcher_queue_depth")
         .and_then(|v| v.as_f64())
         .unwrap_or(-1.0);
-    if queue_depth < 0.0 { return None; }
+    if queue_depth < 0.0 {
+        ctrl.note_failure();
+        return None;
+    }
 
     let mut worker_samples: Vec<(u64, u64)> = Vec::new();
     let mut cold_start_ms_seen: Vec<f64> = Vec::new();
@@ -773,12 +1371,6 @@ fn fetch_dispatcher_metrics(ctrl: &zmq::Socket) -> Option<DispatcherMetrics> {
         }
     }
 
+    ctrl.note_success();
     Some(DispatcherMetrics { queue_depth, worker_samples, cold_start_ms_seen })
-}
-
-fn now_secs_f64() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64()
 }

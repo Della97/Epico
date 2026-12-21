@@ -1,0 +1,130 @@
+# m100-telemetry (LOW-LOAD REGIME) — same Marconi100 trace & payloads, scaled
+# to peak at 12k ev/s (~63% of unfused Branch A capacity).
+#
+# Expected policy behavior: HOLD (0 morphs). No stage saturates, so fusing
+# would only pay a ~270 ms stop-the-world pause for no latency/throughput gain.
+#
+# Run:   epico run --config examples/m100-telemetry/pipeline_low.yaml --project-root .
+# Agent: python3 agents/fuse/loop.py --provider openai --model <id> --period 10
+
+package: epico:m100telemetry@1.0.0
+
+nodes:
+  - name: local
+    host: 127.0.0.1
+    force_tcp: false
+
+types:
+  sample:
+    node_id:      string
+    partition:    string
+    job_state:    string
+    job_id:       u64
+    num_nodes:    u64
+    num_gpus:     u64
+    node_power_w: f64
+    cpu_power_w:  f64
+    mem_power_w:  f64
+    is_anomaly:   bool
+    score:        f64?
+    severity:     string?
+    digest:       string?
+
+source:
+  kind: loadgen
+  profile: trace
+  rate: 12000
+  duration: 180
+  trace_file: ./data/m100_rates.csv
+  payload_file: ./data/m100_payloads.csv
+
+stages:
+  - name: ingest
+    placement: local
+    in:  sample
+    out: sample
+    src: ./stages/ingest.rs
+    scaling: { min: 2, max: 4, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+  - name: calibrate
+    placement: local
+    in:  sample
+    out: sample
+    src: ./stages/calibrate.rs
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+  - name: anomaly_seal
+    placement: local
+    in:  sample
+    out: sample
+    src: ./stages/anomaly_seal.rs
+    deps:
+      sha2: "0.10"
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+  - name: check_bounds
+    placement: local
+    in:  sample
+    out: sample
+    src: ./stages/check_bounds.rs
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+  - name: tag_alert
+    placement: local
+    in:  sample
+    out: sample
+    src: ./stages/tag_alert.rs
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+  - name: join
+    placement: local
+    in:  sample
+    out: sample
+    src: ./stages/join.rs
+    scaling: { min: 2, max: 4, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+  - name: format
+    placement: local
+    in:  sample
+    out: sample
+    src: ./stages/format.rs
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+  - name: sink
+    placement: local
+    in:  sample
+    out: sample
+    src: ./stages/sink.rs
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+edges:
+  - ingest -> calibrate
+  - ingest -> check_bounds
+  - calibrate -> anomaly_seal
+  - check_bounds -> tag_alert
+  - anomaly_seal -> join
+  - tag_alert -> join
+  - join -> format
+  - format -> sink
+
+fusible:
+  - calibrate -> anomaly_seal
+  - check_bounds -> tag_alert
+  - format -> sink
+
+deploy:
+  host: localhost
+  this_host: local
+  ingress: ipc:///tmp/epico-m100telemetry-push
+
+  source_format: binary
+  event_format:  binary
+
+  ingress_mode: inprocess
+  edge_impl: spsc
+  spsc_ring_cap: 512
+
+  credit_window: 16
+  batch_events:  1
+
+  resource_sample_interval_ms: 0

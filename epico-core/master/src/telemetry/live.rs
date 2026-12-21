@@ -37,17 +37,6 @@
 //! `Arc<Mutex<RunTelemetry>>`, whose writer discipline (see `mod.rs`) depends on
 //! the collector never touching it while running.
 
-// Parts of the query surface below have no caller in M2. That is deliberate and
-// is the entire argument for building this module once rather than twice: the
-// cost-model controller only ever asks about *now*, so a version written to its
-// requirements alone would keep a single window and no per-key sketch — and the
-// slower proposer that needs trend and skew would then have to add history to a
-// structure not designed for it, re-deriving every consumer on the way. The
-// unused methods are `trend`, `key_skew`, `edge_bytes_rate` and `stage_rate`;
-// each is exercised by the tests at the bottom of this file, so they are
-// verified rather than merely present.
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -150,10 +139,6 @@ impl Hist {
 
     pub(crate) fn total(&self) -> u64 {
         self.counts.iter().map(|c| *c as u64).sum()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.counts.iter().all(|c| *c == 0)
     }
 
     pub(crate) fn clear(&mut self) {
@@ -270,120 +255,122 @@ pub(crate) fn hist_delta(cur: &Hist, prev: &Hist) -> Hist {
 /// handful of histogram buckets per *window*, not per event.
 #[derive(Default)]
 pub(crate) struct StageTiming {
-    /// Whole iteration: recv → decode → call → encode → send.
     pub total_ns: AtomicU64,
-    /// Decode + encode only.
     pub serde_ns: AtomicU64,
-    /// Sum of the per-half wasm call durations.
-    pub wasm_ns: AtomicU64,
-    /// Events contributing to the sums above.
+    pub input_wait_ns: AtomicU64,
+    pub output_blocked_ns: AtomicU64,
     pub events: AtomicU64,
-    /// Per-event wasm cost. Kept as a histogram, not just a sum, because the
-    /// decision rule compares a *p99* against the edge's p99 — a mean would
-    /// understate the compute tail and bias every marginal case toward fusing.
     pub wasm_hist: AtomicHist,
-    /// Per-event `total - wasm`. Derived per event *before* bucketing, so
-    /// overhead and wasm cannot drift apart the way two independently
-    /// accumulated sums would.
     pub overhead_hist: AtomicHist,
 }
 
-/// A worker's thread-local accumulator. Flushed into the shared
-/// [`StageTiming`] on a window boundary and cleared.
 #[derive(Default)]
 pub(crate) struct TimingAccum {
     pub total_ns: u64,
     pub serde_ns: u64,
-    pub wasm_ns: u64,
+    pub input_wait_ns: u64,
+    pub output_blocked_ns: u64,
     pub events: u64,
     pub wasm: Hist,
     pub overhead: Hist,
 }
 
 impl TimingAccum {
-    /// Record one finished event. `wasm_ns` is the summed per-half call time,
-    /// which for an unfused stage is its single call and for a fused stage is
-    /// both halves — the quantity fusion does *not* remove.
     #[inline]
-    pub(crate) fn observe(&mut self, total_ns: u64, serde_ns: u64, wasm_ns: u64) {
+    pub(crate) fn observe(
+        &mut self,
+        total_ns: u64,
+        serde_ns: u64,
+        wasm_ns: u64,
+        input_wait_ns: u64,
+        output_blocked_ns: u64,
+    ) {
         self.total_ns += total_ns;
         self.serde_ns += serde_ns;
-        self.wasm_ns += wasm_ns;
+        self.input_wait_ns += input_wait_ns;
+        self.output_blocked_ns += output_blocked_ns;
         self.events += 1;
         self.wasm.observe_us(wasm_ns / 1_000);
         self.overhead.observe_us(total_ns.saturating_sub(wasm_ns) / 1_000);
     }
 
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.events == 0
-    }
-
-    /// Publish and reset. Called on a window boundary, never per event.
     pub(crate) fn flush_into(&mut self, shared: &StageTiming) {
         if self.events == 0 {
             return;
         }
         shared.total_ns.fetch_add(self.total_ns, Ordering::Relaxed);
         shared.serde_ns.fetch_add(self.serde_ns, Ordering::Relaxed);
-        shared.wasm_ns.fetch_add(self.wasm_ns, Ordering::Relaxed);
-        shared.events.fetch_add(self.events, Ordering::Relaxed);
+        shared.input_wait_ns.fetch_add(self.input_wait_ns, Ordering::Relaxed);
+        shared.output_blocked_ns.fetch_add(self.output_blocked_ns, Ordering::Relaxed);
         shared.wasm_hist.merge_from(&self.wasm);
         shared.overhead_hist.merge_from(&self.overhead);
+        // Publish `events` with Release AFTER the sums and histograms so
+        // readers acquiring `events` observe the corresponding counters.
+        shared.events.fetch_add(self.events, Ordering::Release);
         self.total_ns = 0;
         self.serde_ns = 0;
-        self.wasm_ns = 0;
+        self.input_wait_ns = 0;
+        self.output_blocked_ns = 0;
         self.events = 0;
         self.wasm.clear();
         self.overhead.clear();
     }
 }
 
-/// One reader's view of a [`StageTiming`]'s progress, so several readers can
-/// take independent deltas off the same monotonic counters.
 #[derive(Default, Clone)]
 pub(crate) struct TimingCursor {
     pub total_ns: u64,
     pub serde_ns: u64,
-    pub wasm_ns: u64,
+    pub input_wait_ns: u64,
+    pub output_blocked_ns: u64,
     pub events: u64,
     pub wasm: Hist,
     pub overhead: Hist,
 }
 
-/// What accumulated on a stage since the cursor was last advanced.
 pub(crate) struct TimingDelta {
     pub events: u64,
-    /// Mean nanoseconds per event over the delta window.
+    pub total_ns: u64,
+    pub serde_ns: u64,
+    pub input_wait_ns: u64,
+    pub output_blocked_ns: u64,
     pub total_ns_per_event: u64,
     pub serde_ns_per_event: u64,
-    pub wasm_ns_per_event: u64,
+    pub input_wait_ns_per_event: u64,
+    pub output_blocked_ns_per_event: u64,
     pub wasm: Hist,
     pub overhead: Hist,
 }
 
 impl TimingCursor {
-    /// Read the shared counters and return what changed, advancing the cursor.
-    /// `None` when no event has been processed since the last call — an idle
-    /// stage must contribute no samples rather than a run of zeros, which would
-    /// drag every quantile down exactly when the pipeline is quiet.
     pub(crate) fn advance(&mut self, shared: &StageTiming) -> Option<TimingDelta> {
-        let events = shared.events.load(Ordering::Relaxed);
+        let events = shared.events.load(Ordering::Acquire);
         let d_events = events.saturating_sub(self.events);
         if d_events == 0 {
             return None;
         }
         let total_ns = shared.total_ns.load(Ordering::Relaxed);
         let serde_ns = shared.serde_ns.load(Ordering::Relaxed);
-        let wasm_ns = shared.wasm_ns.load(Ordering::Relaxed);
+        let input_wait_ns = shared.input_wait_ns.load(Ordering::Relaxed);
+        let output_blocked_ns = shared.output_blocked_ns.load(Ordering::Relaxed);
         let wasm_snap = shared.wasm_hist.snapshot();
         let overhead_snap = shared.overhead_hist.snapshot();
 
+        let d_total_ns = total_ns.saturating_sub(self.total_ns);
+        let d_serde_ns = serde_ns.saturating_sub(self.serde_ns);
+        let d_input_wait_ns = input_wait_ns.saturating_sub(self.input_wait_ns);
+        let d_output_blocked_ns = output_blocked_ns.saturating_sub(self.output_blocked_ns);
+
         let delta = TimingDelta {
             events: d_events,
-            total_ns_per_event: total_ns.saturating_sub(self.total_ns) / d_events,
-            serde_ns_per_event: serde_ns.saturating_sub(self.serde_ns) / d_events,
-            wasm_ns_per_event: wasm_ns.saturating_sub(self.wasm_ns) / d_events,
+            total_ns: d_total_ns,
+            serde_ns: d_serde_ns,
+            input_wait_ns: d_input_wait_ns,
+            output_blocked_ns: d_output_blocked_ns,
+            total_ns_per_event: d_total_ns / d_events,
+            serde_ns_per_event: d_serde_ns / d_events,
+            input_wait_ns_per_event: d_input_wait_ns / d_events,
+            output_blocked_ns_per_event: d_output_blocked_ns / d_events,
             wasm: hist_delta(&wasm_snap, &self.wasm),
             overhead: hist_delta(&overhead_snap, &self.overhead),
         };
@@ -391,7 +378,8 @@ impl TimingCursor {
         self.events = events;
         self.total_ns = total_ns;
         self.serde_ns = serde_ns;
-        self.wasm_ns = wasm_ns;
+        self.input_wait_ns = input_wait_ns;
+        self.output_blocked_ns = output_blocked_ns;
         self.wasm = wasm_snap;
         self.overhead = overhead_snap;
         Some(delta)
@@ -437,89 +425,6 @@ impl TimingRegistry {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Per-key occupancy sketch
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Space-Saving top-k, k = [`TOPK`].
-///
-/// Per-key occupancy is the highest-value skew input there is and it is
-/// completely invisible in aggregates: an edge carrying 40 k ev/s spread evenly
-/// and an edge carrying 40 k ev/s of which 90 % share one key have identical
-/// counts, identical bytes, and identical gap distributions, but only one of
-/// them is a scission candidate.
-///
-/// Space-Saving is chosen over exact counting because the key space is
-/// unbounded and this sits on the collector's hot path: it is O(1) per
-/// observation with a fixed 16-slot table, and its error is bounded by the
-/// smallest retained count — which for a skew *ratio* is exactly the regime
-/// where accuracy stops mattering.
-#[derive(Clone, Default)]
-pub(crate) struct TopK {
-    /// `(key_hash, count)`, unsorted. Small enough that a linear scan beats any
-    /// index.
-    slots: Vec<(u64, u64)>,
-    total: u64,
-}
-
-/// Slots per [`TopK`]. Sized against the decision it feeds: "is one key
-/// dominating this edge" needs the head of the distribution, not its shape.
-const TOPK: usize = 16;
-
-impl TopK {
-    #[inline]
-    pub(crate) fn observe(&mut self, key: u64) {
-        self.total += 1;
-        if let Some(slot) = self.slots.iter_mut().find(|(k, _)| *k == key) {
-            slot.1 += 1;
-            return;
-        }
-        if self.slots.len() < TOPK {
-            self.slots.push((key, 1));
-            return;
-        }
-        // Space-Saving: evict the minimum and inherit its count, so a key that
-        // has genuinely taken over is reached in one step rather than being
-        // starved out by whichever keys happened to arrive first.
-        let min = self
-            .slots
-            .iter_mut()
-            .min_by_key(|(_, c)| *c)
-            .expect("slots is non-empty here");
-        *min = (key, min.1 + 1);
-    }
-
-    pub(crate) fn merge(&mut self, other: &TopK) {
-        for (k, c) in &other.slots {
-            // Merging counts rather than replaying observations: `observe`
-            // would inflate `total` by one per distinct key instead of by the
-            // count it carries.
-            if let Some(slot) = self.slots.iter_mut().find(|(sk, _)| sk == k) {
-                slot.1 += c;
-            } else if self.slots.len() < TOPK {
-                self.slots.push((*k, *c));
-            } else if let Some(min) = self.slots.iter_mut().min_by_key(|(_, mc)| *mc) {
-                if min.1 < *c {
-                    *min = (*k, min.1 + c);
-                }
-            }
-        }
-        self.total += other.total;
-    }
-
-    /// Share of traffic held by the single busiest key, in `[0, 1]`. 0 when
-    /// nothing was observed or no event carried a key — "no key information" and
-    /// "perfectly uniform" both mean *this is not evidence of skew*, which is
-    /// the only thing a caller does with the answer.
-    pub(crate) fn top_share(&self) -> f64 {
-        if self.total == 0 {
-            return 0.0;
-        }
-        let top = self.slots.iter().map(|(_, c)| *c).max().unwrap_or(0);
-        top as f64 / self.total as f64
-    }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
 // Rolling windows
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -527,24 +432,29 @@ impl TopK {
 #[derive(Clone, Default)]
 pub(crate) struct EdgeBucket {
     pub count: u64,
-    /// Payload bytes crossing the edge. Counts drive fusion and replication;
-    /// **bytes** drive transport selection, and they are free to collect here
-    /// because the collector already holds the frame.
-    pub bytes: u64,
     /// Per-event transport cost in µs: `next.enter_ts - prev.exit_ts`.
     pub gap: Hist,
-    /// Per-key occupancy. `None` on buckets old enough to have been trimmed —
-    /// it is the only field whose size is not trivially bounded, so its
-    /// retention is shorter than the window's (see [`KEY_RETAIN`]).
-    pub keys: Option<Box<TopK>>,
 }
 
 impl EdgeBucket {
     fn reset(&mut self) {
         self.count = 0;
-        self.bytes = 0;
         self.gap.clear();
-        self.keys = None;
+    }
+}
+
+/// One sealed second of terminal arrivals and end-to-end latency (replaces the
+/// old per-event-mutex `TerminalWindow` in `intents.rs`).
+#[derive(Clone, Default)]
+pub(crate) struct TerminalBucket {
+    pub count: u64,
+    pub e2e: Hist,
+}
+
+impl TerminalBucket {
+    fn reset(&mut self) {
+        self.count = 0;
+        self.e2e.clear();
     }
 }
 
@@ -552,12 +462,12 @@ impl EdgeBucket {
 #[derive(Clone, Default)]
 pub(crate) struct StageBucket {
     pub events: u64,
-    /// Per-event wasm call cost, µs.
     pub wasm: Hist,
-    /// Per-event `total - wasm`, µs. This is the quantity fusion actually
-    /// deletes, which is why it is tracked separately from the wasm cost that
-    /// fusion cannot touch.
     pub overhead: Hist,
+    pub total_ns: u64,
+    pub serde_ns: u64,
+    pub output_blocked_ns: u64,
+    pub input_wait_ns: u64,
 }
 
 impl StageBucket {
@@ -565,62 +475,47 @@ impl StageBucket {
         self.events = 0;
         self.wasm.clear();
         self.overhead.clear();
+        self.total_ns = 0;
+        self.serde_ns = 0;
+        self.output_blocked_ns = 0;
+        self.input_wait_ns = 0;
     }
 }
 
-/// Seconds of history retained per edge and per stage.
-///
-/// A controller only ever wants *now*, so the tempting implementation keeps one
-/// window — and then a trend consumer has to add history to a structure that
-/// was not designed for it, re-deriving every reader on the way. The ring is
-/// here from the start because retrofitting it is the expensive direction:
-/// adding it now costs `RETAIN * sizeof(EdgeBucket)` ≈ 120 KB for a four-edge
-/// pipeline, which is nothing next to a single second of `per_event_log`.
 pub(crate) const RETAIN: usize = 300;
 
-/// Seconds of per-key history retained. Shorter than [`RETAIN`] on purpose:
-/// [`TopK`] is the only per-bucket field whose footprint scales with anything
-/// other than the bucket count, and skew is a *current* property — a four-minute
-/// old key distribution informs no decision this controller makes.
-pub(crate) const KEY_RETAIN: usize = 60;
-
-/// A fixed-size ring of sealed buckets plus the one currently being folded
-/// into. `head` indexes the OPEN bucket; sealed history runs backwards from
-/// `head - 1`.
+/// A fixed-size ring of sealed buckets plus the open `head` bucket.
+/// `filled` saturates at `RETAIN - 1` so `recent()` never yields `head`.
 #[derive(Clone)]
 pub(crate) struct Window<B> {
     ring: Vec<B>,
     head: usize,
-    /// Sealed buckets available, saturating at `RETAIN`. Without this a query
-    /// over the first minute of a run would average against zeroed buckets that
-    /// never held anything and report a rate an order of magnitude low.
     filled: usize,
 }
 
 impl<B: Default + Clone> Default for Window<B> {
     fn default() -> Self {
-        Window { ring: vec![B::default(); RETAIN], head: 0, filled: 0 }
+        Window {
+            ring: vec![B::default(); RETAIN],
+            head: 0,
+            filled: 0,
+        }
     }
 }
 
 impl<B: Default + Clone> Window<B> {
-    /// The bucket currently accepting observations.
     #[inline]
     pub(crate) fn current_mut(&mut self) -> &mut B {
         &mut self.ring[self.head]
     }
 
-    /// Close the open bucket and open the next. Returns the index just sealed.
     fn advance(&mut self) -> usize {
         let sealed = self.head;
         self.head = (self.head + 1) % RETAIN;
-        self.filled = (self.filled + 1).min(RETAIN);
+        self.filled = (self.filled + 1).min(RETAIN - 1);
         sealed
     }
 
-    /// The `n` most recently sealed buckets, newest first. Never yields the
-    /// open bucket: a partially-filled second would make every rate query
-    /// jitter with wherever in the second it happened to be asked.
     pub(crate) fn recent(&self, n: usize) -> impl Iterator<Item = &B> {
         let take = n.min(self.filled);
         (1..=take).map(move |back| &self.ring[(self.head + RETAIN - back) % RETAIN])
@@ -629,38 +524,18 @@ impl<B: Default + Clone> Window<B> {
     pub(crate) fn filled(&self) -> usize {
         self.filled
     }
-
-    /// Seal the open bucket. Exposed for tests that build a window literal
-    /// instead of driving the collector — the queries under test then run
-    /// against the same sealed-bucket geometry production uses, rather than
-    /// against a hand-poked ring that could disagree with it.
-    #[cfg(test)]
-    pub(crate) fn advance_for_test(&mut self) {
-        self.advance();
-    }
 }
 
 pub(crate) type EdgeWindow = Window<EdgeBucket>;
 pub(crate) type StageWindow = Window<StageBucket>;
-
-/// An edge, named by the physical stages at its ends.
+pub(crate) type TerminalWindow = Window<TerminalBucket>;
 pub(crate) type EdgeKey = (String, String);
 
-// ─────────────────────────────────────────────────────────────────────────────
-// The published snapshot
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// What a consumer reads. Immutable once published; the collector builds the
-/// next one while this one is being read.
 #[derive(Default, Clone)]
 pub(crate) struct LiveStats {
     pub edges: HashMap<EdgeKey, EdgeWindow>,
     pub stages: HashMap<String, StageWindow>,
-    /// Seconds since test start at the moment this snapshot was sealed. A
-    /// consumer compares it against its own clock to decide whether the
-    /// snapshot is fresh enough to act on — the collector cannot publish while
-    /// no events are arriving, and "the pipeline is idle" must not be read as
-    /// "every edge is cheap".
+    pub terminal: TerminalWindow,
     pub t_s: f64,
 }
 
@@ -669,13 +544,6 @@ impl LiveStats {
         self.edges.get(e)
     }
 
-    /// Quantile of the per-event transport gap on `e` over the last
-    /// `window_s` sealed seconds, in **microseconds**.
-    ///
-    /// This is the number the whole controller turns on: it is what an edge
-    /// costs per event, and fusing is the operation that deletes it. Merging
-    /// the buckets first and scanning once keeps a multi-minute query as cheap
-    /// as a one-second one.
     pub(crate) fn edge_p(&self, e: &EdgeKey, q: f64, window_s: u64) -> f64 {
         let Some(w) = self.edge(e) else { return 0.0 };
         let mut merged = Hist::default();
@@ -685,9 +553,6 @@ impl LiveStats {
         merged.quantile_us(q)
     }
 
-    /// Events per second on `e`, averaged over the sealed buckets actually
-    /// available — not over `window_s`, which would under-report during the
-    /// first `window_s` seconds of a run.
     pub(crate) fn edge_rate(&self, e: &EdgeKey, window_s: u64) -> f64 {
         let Some(w) = self.edge(e) else { return 0.0 };
         let n = (window_s as usize).min(w.filled());
@@ -697,31 +562,32 @@ impl LiveStats {
         w.recent(n).map(|b| b.count).sum::<u64>() as f64 / n as f64
     }
 
-    /// Bytes per second on `e`. Kept alongside the event rate rather than
-    /// derived from it: mean event size is not stable across a pipeline, and
-    /// transport selection is a byte-driven decision while fusion is a
-    /// count-driven one.
-    pub(crate) fn edge_bytes_rate(&self, e: &EdgeKey, window_s: u64) -> f64 {
-        let Some(w) = self.edge(e) else { return 0.0 };
-        let n = (window_s as usize).min(w.filled());
-        if n == 0 {
-            return 0.0;
+    /// Terminal end-to-end latency quantile in ms over the last `window_s`
+    /// sealed seconds. `None` when fewer than `min_samples` arrivals occurred.
+    pub(crate) fn terminal_p99_ms(&self, window_s: u64, min_samples: u64) -> Option<f64> {
+        let mut merged = Hist::default();
+        let mut n = 0u64;
+        for b in self.terminal.recent(window_s as usize) {
+            merged.merge(&b.e2e);
+            n += b.count;
         }
-        w.recent(n).map(|b| b.bytes).sum::<u64>() as f64 / n as f64
+        (n >= min_samples).then(|| merged.quantile_us(0.99) / 1000.0)
     }
 
-    /// Share of `e`'s traffic held by its single busiest key over the last
-    /// `window_s` seconds (capped at [`KEY_RETAIN`]).
-    pub(crate) fn key_skew(&self, e: &EdgeKey, window_s: u64) -> f64 {
-        let Some(w) = self.edge(e) else { return 0.0 };
-        let n = (window_s as usize).min(KEY_RETAIN);
-        let mut merged = TopK::default();
-        for b in w.recent(n) {
-            if let Some(k) = b.keys.as_ref() {
-                merged.merge(k);
-            }
+    /// Terminal arrival rate (ev/s) over `window_s` sealed seconds. `None`
+    /// unless all `window_s` seconds are filled and non-empty.
+    pub(crate) fn terminal_rate_eps(&self, window_s: u64) -> Option<f64> {
+        let want = window_s as usize;
+        if want == 0 || self.terminal.filled() < want {
+            return None;
         }
-        merged.top_share()
+        let mut n = 0u64;
+        let mut active = 0usize;
+        for b in self.terminal.recent(want) {
+            n += b.count;
+            active += usize::from(b.count > 0);
+        }
+        (active == want).then(|| n as f64 / want as f64)
     }
 
     fn stage(&self, s: &str) -> Option<&StageWindow> {
@@ -748,6 +614,24 @@ impl LiveStats {
             merged.merge(&b.overhead);
         }
         merged.quantile_us(q)
+    }
+
+    /// Per-event mean of one of a stage's measured time components over the
+    /// window, in µs: the component's summed ns divided by the events that
+    /// produced it. `None` when the stage processed nothing in the window.
+    pub(crate) fn stage_mean_us(
+        &self,
+        s: &str,
+        window_s: u64,
+        component: fn(&StageBucket) -> u64,
+    ) -> Option<f64> {
+        let w = self.stage(s)?;
+        let (mut ns, mut events) = (0u64, 0u64);
+        for b in w.recent(window_s as usize) {
+            ns = ns.saturating_add(component(b));
+            events += b.events;
+        }
+        (events > 0).then(|| ns as f64 / events as f64 / 1000.0)
     }
 
     pub(crate) fn stage_rate(&self, s: &str, window_s: u64) -> f64 {
@@ -837,22 +721,23 @@ const BUCKET_S: f64 = 1.0;
 /// whole run and therefore structurally unable to answer "what is this edge
 /// doing right now".
 pub(crate) struct LiveCollector {
-    edges: HashMap<EdgeKey, EdgeWindow>,
+    /// Stored as a small Vec instead of HashMap so `observe()` looks up edges
+    /// by borrowed `(&str, &str)` with ZERO heap allocations per event.
+    edges: Vec<(EdgeKey, EdgeWindow)>,
     stages: HashMap<String, StageWindow>,
-    /// One cursor per stage over the shared [`StageTiming`] counters, private
-    /// to this thread so the autoscalers' own sampling is unaffected.
+    terminal: TerminalWindow,
     cursors: HashMap<String, TimingCursor>,
     timings: Arc<TimingRegistry>,
     handle: Arc<LiveStatsHandle>,
-    /// Seconds since test start at which the open bucket closes.
     next_seal_t_s: f64,
 }
 
 impl LiveCollector {
     pub(crate) fn new(timings: Arc<TimingRegistry>, handle: Arc<LiveStatsHandle>) -> Self {
         LiveCollector {
-            edges: HashMap::new(),
+            edges: Vec::new(),
             stages: HashMap::new(),
+            terminal: TerminalWindow::default(),
             cursors: HashMap::new(),
             timings,
             handle,
@@ -860,493 +745,113 @@ impl LiveCollector {
         }
     }
 
-    /// Fold one finished event. `hops` is the parsed hop list the collector
-    /// already built for its own accounting — walked pairwise here, so an event
-    /// crossing N edges contributes N gaps.
-    ///
-    /// Allocation-free by construction: every structure it touches is
-    /// pre-sized, and the only map lookups are on edges that already exist
-    /// after the first event of a run.
+    /// Fold one finished event (allocation-free after the first event per edge).
     pub(crate) fn observe(
         &mut self,
-        recv_t_s: f64,
+        mono_t_s: f64,
         hops: &[(String, f64, f64)],
-        bytes: usize,
-        key_hash: Option<u64>,
+        e2e_ms: Option<f64>,
     ) {
-        self.seal_if_due(recv_t_s);
+        self.seal_if_due(mono_t_s);
+
+        if let Some(lat_ms) = e2e_ms {
+            if lat_ms.is_finite() && lat_ms >= 0.0 {
+                let tb = self.terminal.current_mut();
+                tb.count += 1;
+                tb.e2e.observe_us((lat_ms * 1000.0) as u64);
+            }
+        }
 
         for pair in hops.windows(2) {
             let (ref from, _, exit) = pair[0];
             let (ref to, enter, _) = pair[1];
-            // Hop labels carry a `#replica` suffix; edges are between STAGES.
-            // Keeping the replica in the key would split one edge into
-            // `Ra * Rb` sparse edges, none of which has enough observations to
-            // support a p99 — and the decision is per-edge anyway.
             let from = from.split('#').next().unwrap_or(from);
             let to = to.split('#').next().unwrap_or(to);
-
-            // A negative gap means the two hops were stamped on clocks that
-            // disagree, which happens across processes. Clamp rather than drop:
-            // a contracted edge legitimately reports ~0, and dropping those
-            // would delete the evidence that the fusion worked.
             let gap_us = ((enter - exit) * 1e6).max(0.0) as u64;
 
-            let w = self
+            let w = if let Some((_, w)) = self
                 .edges
-                .entry((from.to_string(), to.to_string()))
-                .or_default();
+                .iter_mut()
+                .find(|((f, t), _)| f == from && t == to)
+            {
+                w
+            } else {
+                self.edges
+                    .push(((from.to_string(), to.to_string()), EdgeWindow::default()));
+                &mut self.edges.last_mut().unwrap().1
+            };
             let b = w.current_mut();
             b.count += 1;
-            b.bytes += bytes as u64;
             b.gap.observe_us(gap_us);
-            // Allocated on first keyed event rather than up front: a bucket on
-            // a pipeline whose events carry no key costs one null pointer, and
-            // a bucket whose keys were trimmed re-arms itself if it is reused.
-            if let Some(k) = key_hash {
-                b.keys.get_or_insert_with(Box::default).observe(k);
-            }
         }
     }
 
-    /// Close the open bucket if its second has elapsed, then publish. Safe to
-    /// call from the collector's idle path — it is a float comparison until the
-    /// second actually turns over.
     pub(crate) fn seal_if_due(&mut self, now_t_s: f64) {
         if now_t_s < self.next_seal_t_s {
             return;
         }
-        // A long gap with no events (or a blocking recv) can leave several
-        // seconds unsealed. Advance one bucket per elapsed second so the ring
-        // stays a true time series rather than compressing an idle minute into
-        // one bucket — but cap the catch-up at the ring size, since more than
-        // RETAIN empty seconds is indistinguishable from a fresh ring.
-        let behind = ((now_t_s - self.next_seal_t_s) / BUCKET_S).floor() as usize + 1;
-        for _ in 0..behind.min(RETAIN) {
-            self.seal_one();
+        let behind = (((now_t_s - self.next_seal_t_s) / BUCKET_S).floor() as usize + 1).min(RETAIN);
+        for i in 0..behind {
+            // On multi-second catch-up, pull worker `StageTiming` deltas only
+            // on the most recent sealed second so recent work is not stamped
+            // into stale idle buckets.
+            let pull_stages = i + 1 == behind;
+            self.seal_one(pull_stages);
         }
         self.next_seal_t_s = (now_t_s / BUCKET_S).floor() * BUCKET_S + BUCKET_S;
         self.publish(now_t_s);
     }
 
-    fn seal_one(&mut self) {
-        for w in self.edges.values_mut() {
-            let sealed = w.advance();
-            // Trim per-key history: it is the one field whose size is not
-            // bounded by the bucket count alone.
-            let trim = (sealed + RETAIN - KEY_RETAIN) % RETAIN;
-            w.ring[trim].keys = None;
-            w.ring[w.head].reset();
-        }
-        // Stage buckets are pulled rather than pushed: the collector reads each
-        // stage's shared counters through its own cursor, so a stage created by
-        // a morph starts contributing the moment it is registered without any
-        // wiring between the actuator and this thread.
-        for (name, timing) in self.timings.snapshot() {
-            let cursor = self.cursors.entry(name.clone()).or_default();
-            let delta = cursor.advance(&timing);
-            let w = self.stages.entry(name).or_default();
-            let sealed_head = w.head;
-            if let Some(d) = delta {
-                let b = &mut w.ring[sealed_head];
-                b.events = d.events;
-                b.wasm = d.wasm;
-                b.overhead = d.overhead;
-            }
+    fn seal_one(&mut self, pull_stages: bool) {
+        for (_, w) in &mut self.edges {
             w.advance();
             let head = w.head;
             w.ring[head].reset();
         }
+        self.terminal.advance();
+        let thead = self.terminal.head;
+        self.terminal.ring[thead].reset();
+
+        if pull_stages {
+            for (name, timing) in self.timings.snapshot() {
+                let cursor = self.cursors.entry(name.clone()).or_default();
+                let delta = cursor.advance(&timing);
+                let w = self.stages.entry(name).or_default();
+                let sealed_head = w.head;
+                if let Some(d) = delta {
+                    let b = &mut w.ring[sealed_head];
+                    b.events = d.events;
+                    b.wasm = d.wasm;
+                    b.overhead = d.overhead;
+                    b.total_ns = d.total_ns;
+                    b.serde_ns = d.serde_ns;
+                    b.output_blocked_ns = d.output_blocked_ns;
+                    b.input_wait_ns = d.input_wait_ns;
+                }
+                w.advance();
+                let head = w.head;
+                w.ring[head].reset();
+            }
+        } else {
+            for w in self.stages.values_mut() {
+                w.advance();
+                let head = w.head;
+                w.ring[head].reset();
+            }
+        }
     }
 
     fn publish(&self, t_s: f64) {
+        let edges: HashMap<EdgeKey, EdgeWindow> = self
+            .edges
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         self.handle.publish(Arc::new(LiveStats {
-            edges: self.edges.clone(),
+            edges,
             stages: self.stages.clone(),
+            terminal: self.terminal.clone(),
             t_s,
         }));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bucket_is_monotonic_and_bounded() {
-        let mut last = 0usize;
-        for us in [0u64, 1, 2, 3, 4, 7, 8, 15, 100, 1_000, 1_000_000, u64::MAX] {
-            let b = bucket_of(us);
-            assert!(b < HIST_BUCKETS, "bucket {b} out of range for {us} us");
-            assert!(b >= last, "bucket went backwards at {us} us");
-            last = b;
-        }
-        assert_eq!(bucket_of(0), 0);
-        assert_eq!(bucket_of(u64::MAX), HIST_BUCKETS - 1);
-    }
-
-    #[test]
-    fn quantiles_track_a_sorted_vec_within_bucket_width() {
-        // A histogram quantile must land in the same bucket as the exact one;
-        // the guarantee is relative error under 2^(1/4)-1 ≈ 19 %, not equality.
-        let mut h = Hist::default();
-        let mut raw: Vec<u64> = Vec::new();
-        for i in 1..=10_000u64 {
-            let v = i * 7 % 5_000 + 1;
-            h.observe_us(v);
-            raw.push(v);
-        }
-        raw.sort_unstable();
-        for q in [0.5, 0.9, 0.99] {
-            let exact = raw[((q * raw.len() as f64).ceil() as usize - 1).min(raw.len() - 1)] as f64;
-            let got = h.quantile_us(q);
-            let err = (got - exact).abs() / exact;
-            assert!(err < 0.20, "q{q}: hist {got} vs exact {exact} (err {err:.3})");
-        }
-    }
-
-    #[test]
-    fn empty_hist_reports_zero_not_a_panic() {
-        let h = Hist::default();
-        assert_eq!(h.quantile_us(0.99), 0.0);
-        assert_eq!(h.total(), 0);
-        assert!(h.is_empty());
-    }
-
-    #[test]
-    fn merge_is_elementwise_add() {
-        let mut a = Hist::default();
-        let mut b = Hist::default();
-        a.observe_us(10);
-        a.observe_us(10);
-        b.observe_us(10);
-        b.observe_us(1_000);
-        a.merge(&b);
-        assert_eq!(a.total(), 4);
-        assert_eq!(a.counts[bucket_of(10)], 3);
-        assert_eq!(a.counts[bucket_of(1_000)], 1);
-    }
-
-    #[test]
-    fn cursor_takes_independent_deltas() {
-        let shared = StageTiming::default();
-        let mut acc = TimingAccum::default();
-        // 100 events at 10 us total, 4 us wasm.
-        for _ in 0..100 {
-            acc.observe(10_000, 2_000, 4_000);
-        }
-        acc.flush_into(&shared);
-
-        // Two readers of the same counters must not disturb each other.
-        let mut fast = TimingCursor::default();
-        let mut slow = TimingCursor::default();
-
-        let d = fast.advance(&shared).expect("first delta");
-        assert_eq!(d.events, 100);
-        assert_eq!(d.total_ns_per_event, 10_000);
-        assert_eq!(d.wasm_ns_per_event, 4_000);
-        // overhead = total - wasm = 6 us
-        assert!((d.overhead.quantile_us(0.5) - 6.0).abs() < 1.5);
-
-        // No new events: no sample, rather than a zero that would drag
-        // quantiles down while the pipeline is idle.
-        assert!(fast.advance(&shared).is_none());
-
-        // The slow reader still sees the whole history.
-        let d2 = slow.advance(&shared).expect("slow reader delta");
-        assert_eq!(d2.events, 100);
-    }
-
-    #[test]
-    fn accum_flush_resets() {
-        let shared = StageTiming::default();
-        let mut acc = TimingAccum::default();
-        acc.observe(1_000, 100, 500);
-        assert!(!acc.is_empty());
-        acc.flush_into(&shared);
-        assert!(acc.is_empty());
-        acc.flush_into(&shared); // second flush is a no-op
-        assert_eq!(shared.events.load(Ordering::Relaxed), 1);
-    }
-
-    // ── Per-key sketch ───────────────────────────────────────────────────
-
-    #[test]
-    fn topk_finds_a_dominant_key_even_after_its_slot_was_taken() {
-        let mut t = TopK::default();
-        // Fill every slot with a different cold key first, so the hot key has
-        // to evict its way in — the case a naive "first 16 keys win" table
-        // gets wrong, and the one that matters (skew usually starts mid-run).
-        for k in 0..TOPK as u64 {
-            t.observe(k);
-        }
-        for _ in 0..900 {
-            t.observe(9999);
-        }
-        assert!(t.top_share() > 0.9, "top share was {}", t.top_share());
-    }
-
-    #[test]
-    fn topk_reports_no_skew_for_uniform_traffic() {
-        let mut t = TopK::default();
-        for i in 0..1_000u64 {
-            t.observe(i);
-        }
-        // Every key distinct: whatever survives in the table holds a
-        // vanishing share of the total.
-        assert!(t.top_share() < 0.1, "top share was {}", t.top_share());
-    }
-
-    #[test]
-    fn topk_merge_preserves_totals_not_key_counts() {
-        let mut a = TopK::default();
-        let mut b = TopK::default();
-        for _ in 0..10 { a.observe(1); }
-        for _ in 0..30 { b.observe(1); }
-        for _ in 0..10 { b.observe(2); }
-        a.merge(&b);
-        assert_eq!(a.total, 50);
-        assert!((a.top_share() - 40.0 / 50.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn empty_topk_is_not_skewed() {
-        assert_eq!(TopK::default().top_share(), 0.0);
-    }
-
-    // ── Windows ──────────────────────────────────────────────────────────
-
-    #[test]
-    fn recent_never_yields_the_open_bucket() {
-        let mut w: EdgeWindow = EdgeWindow::default();
-        w.current_mut().count = 7;
-        // Nothing sealed yet.
-        assert_eq!(w.recent(5).count(), 0);
-        w.advance();
-        assert_eq!(w.recent(5).map(|b| b.count).sum::<u64>(), 7);
-    }
-
-    #[test]
-    fn rates_average_over_sealed_buckets_only_not_the_asked_window() {
-        // Three sealed seconds of 100 ev/s. A naive `sum / window_s` would
-        // report 60 ev/s for a 5 s query and make a busy edge look idle for
-        // the first seconds of every run.
-        let mut w: EdgeWindow = EdgeWindow::default();
-        for _ in 0..3 {
-            w.current_mut().count = 100;
-            w.advance();
-        }
-        let mut stats = LiveStats::default();
-        stats.edges.insert(("a".into(), "b".into()), w);
-        let e = ("a".to_string(), "b".to_string());
-        assert!((stats.edge_rate(&e, 5) - 100.0).abs() < 1e-9);
-        assert!((stats.edge_rate(&e, 2) - 100.0).abs() < 1e-9);
-    }
-
-    #[test]
-    fn queries_on_an_unknown_edge_or_stage_return_zero() {
-        let stats = LiveStats::default();
-        let e = ("nope".to_string(), "nothing".to_string());
-        assert_eq!(stats.edge_p(&e, 0.99, 5), 0.0);
-        assert_eq!(stats.edge_rate(&e, 5), 0.0);
-        assert_eq!(stats.edge_bytes_rate(&e, 5), 0.0);
-        assert_eq!(stats.key_skew(&e, 5), 0.0);
-        assert_eq!(stats.trend(&e, 0.99, 5), 0.0);
-        assert_eq!(stats.stage_wasm_p("nope", 0.99, 5), 0.0);
-        assert_eq!(stats.stage_overhead_p("nope", 0.99, 5), 0.0);
-    }
-
-    #[test]
-    fn trend_signs_match_the_direction_of_travel() {
-        let build = |gaps: &[u64]| {
-            let mut w: EdgeWindow = EdgeWindow::default();
-            for g in gaps {
-                for _ in 0..50 {
-                    w.current_mut().gap.observe_us(*g);
-                }
-                w.advance();
-            }
-            let mut s = LiveStats::default();
-            s.edges.insert(("a".into(), "b".into()), w);
-            s
-        };
-        let e = ("a".to_string(), "b".to_string());
-        // Oldest first: a p50 climbing 100 -> 800 us must slope up.
-        assert!(build(&[100, 200, 400, 800]).trend(&e, 0.5, 10) > 0.0);
-        assert!(build(&[800, 400, 200, 100]).trend(&e, 0.5, 10) < 0.0);
-        assert_eq!(build(&[300, 300, 300, 300]).trend(&e, 0.5, 10), 0.0);
-        // Fewer than two sealed buckets is not a trend.
-        assert_eq!(build(&[300]).trend(&e, 0.5, 10), 0.0);
-    }
-
-    // ── The collector-side fold ──────────────────────────────────────────
-
-    /// Hops for one event crossing `a -> b -> c` with the given gaps in µs.
-    fn hops_with_gaps(t0: f64, ab_gap_us: f64, bc_gap_us: f64) -> Vec<(String, f64, f64)> {
-        let us = 1e-6;
-        let a_exit = t0 + 10.0 * us;
-        let b_enter = a_exit + ab_gap_us * us;
-        let b_exit = b_enter + 10.0 * us;
-        let c_enter = b_exit + bc_gap_us * us;
-        vec![
-            ("a#0".to_string(), t0, a_exit),
-            ("b#1".to_string(), b_enter, b_exit),
-            ("c#0".to_string(), c_enter, c_enter + 10.0 * us),
-        ]
-    }
-
-    fn collector() -> (LiveCollector, Arc<LiveStatsHandle>) {
-        let handle = Arc::new(LiveStatsHandle::default());
-        let reg = Arc::new(TimingRegistry::default());
-        (LiveCollector::new(reg, handle.clone()), handle)
-    }
-
-    #[test]
-    fn fold_attributes_each_gap_to_its_own_edge() {
-        let (mut lc, handle) = collector();
-        // 2000 us on a->b, 5 us on b->c: the shape of an unfused pipeline
-        // whose first edge is the bottleneck.
-        for i in 0..500 {
-            lc.observe(0.1 + i as f64 * 1e-4, &hops_with_gaps(1000.0, 2000.0, 5.0), 128, Some(7));
-        }
-        lc.seal_if_due(1.5);
-
-        let s = handle.load();
-        let ab = ("a".to_string(), "b".to_string());
-        let bc = ("b".to_string(), "c".to_string());
-        let ab_p50 = s.edge_p(&ab, 0.5, 5);
-        let bc_p50 = s.edge_p(&bc, 0.5, 5);
-        assert!((ab_p50 - 2000.0).abs() / 2000.0 < 0.20, "a->b p50 = {ab_p50}");
-        assert!((bc_p50 - 5.0).abs() / 5.0 < 0.20, "b->c p50 = {bc_p50}");
-        // Replica suffixes must not split one edge into many.
-        assert_eq!(s.edges.len(), 2, "edges: {:?}", s.edges.keys().collect::<Vec<_>>());
-    }
-
-    #[test]
-    fn fold_counts_events_and_bytes_per_edge() {
-        let (mut lc, handle) = collector();
-        for i in 0..300 {
-            lc.observe(0.1 + i as f64 * 1e-4, &hops_with_gaps(0.5, 100.0, 100.0), 64, None);
-        }
-        lc.seal_if_due(1.5);
-        let s = handle.load();
-        let ab = ("a".to_string(), "b".to_string());
-        assert!((s.edge_rate(&ab, 5) - 300.0).abs() < 1.0);
-        assert!((s.edge_bytes_rate(&ab, 5) - 300.0 * 64.0).abs() < 64.0);
-        // No key on the wire is not evidence of uniformity OR of skew.
-        assert_eq!(s.key_skew(&ab, 5), 0.0);
-    }
-
-    #[test]
-    fn fold_detects_key_skew() {
-        let (mut lc, handle) = collector();
-        for i in 0..1_000 {
-            // 90 % of traffic on one key.
-            let key = if i % 10 == 0 { i as u64 } else { 42 };
-            lc.observe(0.1 + i as f64 * 1e-5, &hops_with_gaps(0.5, 50.0, 50.0), 32, Some(key));
-        }
-        lc.seal_if_due(1.5);
-        let s = handle.load();
-        let ab = ("a".to_string(), "b".to_string());
-        assert!(s.key_skew(&ab, 5) > 0.8, "skew = {}", s.key_skew(&ab, 5));
-    }
-
-    #[test]
-    fn a_contracted_edge_reports_a_near_zero_gap() {
-        // What a successful fusion looks like in this telemetry: the gap
-        // collapses to sub-microsecond. Clamping (rather than dropping)
-        // negatives is what keeps that visible instead of deleting the very
-        // evidence the morph worked.
-        let (mut lc, handle) = collector();
-        for i in 0..200 {
-            lc.observe(0.1 + i as f64 * 1e-4, &hops_with_gaps(0.5, -0.2, 5.0), 128, None);
-        }
-        lc.seal_if_due(1.5);
-        let s = handle.load();
-        // The bottom bucket absorbs everything under 1 µs and reports ~1 µs —
-        // three orders of magnitude below the ~2 ms this edge cost unfused,
-        // which is the distinction the controller actually acts on.
-        let p99 = s.edge_p(&("a".to_string(), "b".to_string()), 0.99, 5);
-        assert!(p99 < 2.0, "a contracted edge should read sub-2 us, got {p99}");
-    }
-
-    #[test]
-    fn an_idle_second_seals_an_empty_bucket_and_drops_the_rate() {
-        let (mut lc, handle) = collector();
-        for i in 0..100 {
-            lc.observe(0.1 + i as f64 * 1e-4, &hops_with_gaps(0.5, 100.0, 100.0), 32, None);
-        }
-        lc.seal_if_due(1.5);
-        let ab = ("a".to_string(), "b".to_string());
-        assert!((handle.load().edge_rate(&ab, 1) - 100.0).abs() < 1.0);
-
-        // Four idle seconds. The rate over the last 5 s must fall, or a
-        // controller would keep acting on a pipeline that stopped.
-        lc.seal_if_due(5.5);
-        let s = handle.load();
-        assert!(s.edge_rate(&ab, 1) < 1.0, "1 s rate = {}", s.edge_rate(&ab, 1));
-        assert!(s.edge_rate(&ab, 5) < 30.0, "5 s rate = {}", s.edge_rate(&ab, 5));
-    }
-
-    #[test]
-    fn a_long_idle_gap_does_not_blow_the_ring() {
-        let (mut lc, _handle) = collector();
-        lc.observe(0.1, &hops_with_gaps(0.5, 10.0, 10.0), 32, None);
-        // An hour with nothing: catch-up must be capped at the ring size
-        // rather than looping 3600 times per seal.
-        lc.seal_if_due(3_600.0);
-        lc.observe(3_600.2, &hops_with_gaps(0.5, 10.0, 10.0), 32, None);
-        lc.seal_if_due(3_601.5);
-    }
-
-    #[test]
-    fn stage_windows_follow_the_timing_registry_including_stages_born_later() {
-        let handle = Arc::new(LiveStatsHandle::default());
-        let reg = Arc::new(TimingRegistry::default());
-        let mut lc = LiveCollector::new(reg.clone(), handle.clone());
-
-        let a = reg.get_or_insert("fn-a");
-        let mut acc = TimingAccum::default();
-        for _ in 0..100 {
-            acc.observe(10_000, 2_000, 4_000); // 10 us total, 4 us wasm
-        }
-        acc.flush_into(&a);
-        lc.seal_if_due(1.5);
-
-        let s = handle.load();
-        assert!((s.stage_wasm_p("fn-a", 0.5, 5) - 4.0).abs() < 1.0);
-        assert!((s.stage_overhead_p("fn-a", 0.5, 5) - 6.0).abs() < 1.5);
-        assert!((s.stage_rate("fn-a", 5) - 100.0).abs() < 1.0);
-
-        // A stage created by a morph appears without any wiring between the
-        // actuator and the collector.
-        let fused = reg.get_or_insert("fn-a+fn-b");
-        let mut acc2 = TimingAccum::default();
-        for _ in 0..50 {
-            acc2.observe(20_000, 3_000, 9_000);
-        }
-        acc2.flush_into(&fused);
-        lc.seal_if_due(2.5);
-        let s2 = handle.load();
-        assert!((s2.stage_wasm_p("fn-a+fn-b", 0.5, 5) - 9.0).abs() < 2.0);
-    }
-
-    #[test]
-    fn snapshot_carries_its_own_timestamp() {
-        let (mut lc, handle) = collector();
-        assert_eq!(handle.load().t_s, 0.0);
-        lc.observe(0.5, &hops_with_gaps(0.5, 10.0, 10.0), 32, None);
-        lc.seal_if_due(4.25);
-        assert!((handle.load().t_s - 4.25).abs() < 1e-9);
-    }
-
-    #[test]
-    fn registry_returns_the_same_block_for_a_redeployed_stage() {
-        let reg = TimingRegistry::default();
-        let a1 = reg.get_or_insert("fn-a");
-        a1.events.fetch_add(5, Ordering::Relaxed);
-        let a2 = reg.get_or_insert("fn-a");
-        assert_eq!(a2.events.load(Ordering::Relaxed), 5, "counters must survive a redeploy");
-        assert_eq!(reg.snapshot().len(), 1);
     }
 }

@@ -1,19 +1,12 @@
 //! Captures metadata about the build environment and exposes it to the
 //! agent via environment variables, read at runtime via `option_env!`.
 //!
-//! - EPICO_RUSTC_VERSION    — output of `rustc --version`.
-//! - EPICO_GIT_COMMIT       — `git rev-parse HEAD` if inside a repo.
-//! - EPICO_GIT_DIRTY        — "1" if the working tree has uncommitted
-//!                             changes, else "0".
-//! - EPICO_WASMTIME_VERSION — resolved wasmtime version, read from the
-//!                             workspace `Cargo.lock`.
-//! - EPICO_VERSION          — the release version, inherited from
-//!                             `[workspace.package] version` (one source of
-//!                             truth for the whole workspace).
-//! - EPICO_GIT_TAG          — `git describe --tags`, i.e. what the GitHub
-//!                             release page will show. Recorded alongside
-//!                             EPICO_VERSION so a mismatch between the two is
-//!                             visible in the run record rather than silent.
+//! - `EPICO_RUSTC_VERSION` — output of `rustc --version`.
+//! - `EPICO_GIT_COMMIT` — `git rev-parse HEAD` if inside a repo.
+//! - `EPICO_GIT_DIRTY` — `"1"` if the working tree has uncommitted changes, else `"0"`.
+//! - `EPICO_WASMTIME_VERSION` — resolved wasmtime version, read from the workspace `Cargo.lock`.
+//! - `EPICO_VERSION` — release version from `[workspace.package] version`.
+//! - `EPICO_GIT_TAG` — `git describe --tags` recorded alongside `EPICO_VERSION`.
 //!
 //! All are best-effort: if `git` or `rustc` aren't available, the
 //! variables are unset and the agent defaults to "unknown".

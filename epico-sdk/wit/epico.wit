@@ -2,8 +2,8 @@
 //
 //   - one record `event` carries all domain fields, every field optional,
 //     mirroring today's loose JSON shape
-//   - a separate `bench-ctx` record carries host-managed timing fields
-//     that functions forward but never touch
+//   - a separate `bench-ctx` record carries host-owned timing/identity fields
+//     that functions may read; returned values are ignored by the host
 //   - every stage exports `process-event(event, bench-ctx) -> tuple<event, bench-ctx>`
 //
 // All three stages currently share the same world. When schemas diverge
@@ -41,14 +41,15 @@ interface types {
 
     // Bench/timing fields. The host injects these on the way in and
     // appends to `bench-hops` on the way out (in the worker, after the
-    // wasm call returns). Functions take this as a parameter and return
-    // it unchanged — wit-bindgen makes that a one-line passthrough.
+    // wasm call returns). Functions take this as a parameter and return an
+    // ABI-compatible copy. The return is not authoritative: the host retains
+    // the input identity/timestamps and appends its own measured hop.
     record bench-ctx {
         bench-ts-wall:  option<f64>,
         bench-ts:       option<f64>,
         bench-seq:      option<u64>,
         // Each entry is (stage-name, enter-ts, exit-ts). Hops accumulated
-        // by the host post-call; the function only forwards what it received.
+        // by the host post-call. Guest changes are ignored.
         bench-hops:     list<bench-hop>,
     }
 
@@ -62,9 +63,9 @@ interface types {
 interface process {
     use types.{event, bench-ctx};
 
-    // Stage entrypoint. Returns the transformed event and the (untouched)
-    // bench context. The host appends the new hop to bench-ctx after this
-    // call returns; the guest must not mutate bench-ctx itself.
+    // Stage entrypoint. Returns one transformed event plus an ABI-compatible
+    // bench context. Guests may inspect the incoming context, but the host
+    // ignores the returned context and appends its own measured hop.
     process-event: func(ev: event, bench: bench-ctx) -> tuple<event, bench-ctx>;
 }
 

@@ -2,7 +2,7 @@
 # (roadmap M2, phase 5e).
 #
 # The floor is the smallest per-event gain that counts as a real gain rather
-# than run-to-run noise, and it CANNOT be a constant. RESULTS.md C7:
+# than run-to-run noise, and it CANNOT be a constant:
 #
 #   > Break-even is `S^2 / (2 * delta)`, so a near-zero delta drives the
 #   > estimate toward zero and produces confident-looking nonsense: the identity

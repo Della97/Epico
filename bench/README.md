@@ -1,8 +1,24 @@
-# two-stage-min — transport × codec benchmark
+# Benchmarks
 
-A/B (well, 3×2) over two independent axes on the two-stage-min pipeline,
-everything else held constant (loadgen source, 1 replica/stage, credit window,
-sensors).
+Readers print missing metrics as `n/a`; absence is not a measured zero.
+
+## Scripts in `bench/`
+
+| Script | Purpose |
+|---|---|
+| `bench_codec.sh` + `parse_summary.py` | 3×2 transport (`zeromq \| mpmc \| spsc`) × codec (`json \| binary`) matrix on `examples/two-stage-min` |
+| `morph_bench.sh` + `analyze_morph.py` + `compare_morph.py` | Runtime fusion/scission switch-cost and break-even harness on `examples/fusion-chain` |
+| `calibrate_controller.py` | Identity-morph noise-floor calibration for `controller.rs` |
+| `ab_bench.sh` + `analyze_ab.py` | Interleaved A/B runner for runtime env-flag experiments |
+| `native_decomp.sh` + `analyze_decomp.py` | Stage overhead decomposition using `EPICO_NATIVE_STAGE` |
+
+---
+
+## `bench_codec.sh` — transport × codec benchmark
+
+A 3×2 matrix over two independent axes on `examples/two-stage-min`, holding
+loadgen source, replica count (`min: 5, max: 5`), credit window, and sensors
+constant.
 
 ## Axes
 
@@ -49,10 +65,9 @@ the agent-side dispatchers with rings.
 
 Each cell runs `REPS` times; the table shows the **median**.
 
-## Run
+## Run (from repo root)
 
 ```bash
-cd examples/two-stage-min
 ./bench/bench_codec.sh
 ```
 

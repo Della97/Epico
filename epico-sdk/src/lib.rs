@@ -21,15 +21,22 @@
 //! ## Function shapes
 //!
 //! **Shape 1: `fn(ev: InType) -> OutType`**
-//! Bench-ctx is auto-forwarded. Use when your stage only transforms
+//! Bench-ctx is passed through the ABI automatically. Use when your stage only transforms
 //! the domain event.
 //!
 //! **Shape 2: `fn(ev: InType, bench: BenchCtx) -> (OutType, BenchCtx)`**
-//! Full access to bench context. Use when you need to read timing data.
+//! Read access to the host-supplied benchmark context. The runtime ignores the
+//! returned context and preserves its own sequence, timestamps, and hop history.
 //!
 //! **Legacy shape: `fn(ev) -> Event`**
 //! For stages using the all-optional Event record (Path A compatibility).
 //! No explicit type annotation needed — `Event` is assumed.
+//!
+//! A stage call produces exactly one output record. Filtering, batching,
+//! persistent logical state, and external effects are not SDK capabilities in
+//! this contract. A Wasm instance may still retain globals or memory between
+//! calls, so automatic fusion/split eligibility must be declared explicitly;
+//! the absence of a state API is not proof that a component is pure.
 
 /// Declare a stage. Expands into the full wit-bindgen + Guest + export
 /// scaffolding. The user writes only the transformation body.
@@ -121,6 +128,16 @@ macro_rules! stage {
         }
 
         export!(__EpicoStage);
+    };
+
+    ($($invalid:tt)*) => {
+        compile_error!(concat!(
+            "unsupported epico stage signature; expected one of: ",
+            "fn name(ev: Input) -> Output, ",
+            "fn name(ev: Input, bench: BenchCtx) -> (Output, BenchCtx), ",
+            "fn name(ev) -> Event, or ",
+            "fn name(ev, bench) -> (Event, BenchCtx)"
+        ));
     };
 }
 

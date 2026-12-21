@@ -1,0 +1,137 @@
+# three-stage-real (CARDIFF PoC): the pipeline the deployment agent drives.
+#
+# Same stages as pipeline_lowrate.yaml, deliberately under-provisioned: every
+# stage boots at min 1 / max 1, which holds about 11.5k ev/s on this pipeline
+# (validate is the bottleneck). The source pushes 18k ev/s for 120 s, so the
+# latency intent is violated within seconds. Raising validate's `max` to 3
+# brings it back to `met` about 25 s later (the 10 s window must first clear
+# the backlog). Measured 2026-11-26 on a 10-core Mac; re-tune `rate` on other
+# hardware so that max 1 violates and max 3 meets.
+#
+# The steady loadgen drops what the ingress socket will not take, so compare
+# per-stage counts against `loadgen_sent`, not rate x duration.
+#
+# By hand:
+#   epico ctl state
+#   epico ctl submit set-scaling validate --max 3 --expect-gen 0
+#   epico ctl intents
+
+package: epico:real@1.0.0
+
+variables:
+  min_replicas: &min_replicas 1
+  max_replicas: &max_replicas 1
+
+nodes:
+  - name: local
+    host: 127.0.0.1
+    force_tcp: false
+
+types:
+  # What the source emits.
+  raw:
+    sensor_id:   string
+    sensor_type: string
+    location:    string
+    unit:        string?
+    value:       f64
+
+  # validate -> score: canonicalized, unit-normalized, rule-scored.
+  clean:
+    key:         string
+    sensor_type: string
+    zone:        u64
+    value:       f64
+    reject:      u64
+    family:      string
+    id_distance: u64
+    valid:       bool
+
+  # score -> fingerprint: calibrated and risk-scored.
+  scored:
+    key:         string
+    value:       f64
+    calibrated:  f64
+    score:       f64
+    nearest_km:  f64
+    valid:       bool
+
+  # Terminal record.
+  sealed:
+    key:      string
+    score:    f64
+    digest:   string
+    severity: string
+
+source:
+  kind: loadgen
+  profile: steady
+  rate: 18000
+  duration: 120
+  sensors: 100
+
+sink:
+  placement: local
+  src: ./stages/sink.rs
+
+stages:
+  - name: validate
+    placement: local
+    in:  raw
+    out: clean
+    src: ./stages/validate.rs
+    scaling:
+      min: *min_replicas
+      max: *max_replicas
+      queue_up: 50
+      cooldown_up_s: 0.1
+      cooldown_down_s: 30
+
+  - name: score
+    placement: local
+    in:  clean
+    out: scored
+    src: ./stages/score.rs
+    scaling:
+      min: *min_replicas
+      max: *max_replicas
+      queue_up: 50
+      cooldown_up_s: 0.1
+      cooldown_down_s: 30
+
+  - name: fingerprint
+    placement: local
+    in:  scored
+    out: sealed
+    src: ./stages/fingerprint.rs
+    # Iterated SHA-256. Cached in the local cargo registry, so this builds
+    # offline.
+    deps:
+      sha2: "0.10"
+    scaling:
+      min: *min_replicas
+      max: *max_replicas
+      queue_up: 50
+      cooldown_up_s: 0.1
+      cooldown_down_s: 30
+
+edges:
+  - validate -> score
+  - score -> fingerprint
+
+# What the deployment agent is asked to hold. Latency is violated at the boot
+# sizing (one replica per stage) and met once the agent raises `max`.
+intents:
+  latency:    { p99_ms: 50 }
+  throughput: { min_eps: 16200 }
+  budget:     { max_instances: 9, max_cores: 6 }
+  priority:   [latency, throughput]
+
+deploy:
+  this_host: local
+  ingress: ipc:///tmp/epico-three-stage-real-poc-push
+  # mpmc, not spsc: an SPSC mesh fixes each stage's replica-index space at
+  # boot from `max`, so `set-scaling` could never raise it past 1 here.
+  edge_impl: mpmc
+  source_format: binary
+  resource_sample_interval_ms: 250

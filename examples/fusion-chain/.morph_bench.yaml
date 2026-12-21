@@ -1,16 +1,7 @@
-# .morph_bench.yaml — the break-even measurement config (roadmap M2, phase 4).
+# .morph_bench.yaml — switch-cost and break-even measurement config.
 #
-# Distinct from .morph_test.yaml, and the differences are the whole point:
-#
-#   .morph_test.yaml   pulse source, idle gaps, min_replicas 0.
-#                      Proves CONSERVATION across the switch. Bursty on purpose:
-#                      the morph has to cope with a stage set that is also
-#                      scaling.
-#
-#   .morph_bench.yaml  tp source, sustained, fixed replica counts.
-#                      Measures SWITCH COST S and break-even. Bursty load would
-#                      make the numbers a lottery on whether a morph happened to
-#                      land inside a burst.
+# Uses a sustained `tp` source and fixed replica counts so switch cost S and
+# break-even are measured cleanly without autoscaler scaling interference.
 #
 # Three properties this config needs that the conservation config deliberately
 # lacks:

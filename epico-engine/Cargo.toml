@@ -1,0 +1,13 @@
+[package]
+name = "epico-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+wasmparser = "0.218"
+wasmtime.workspace = true

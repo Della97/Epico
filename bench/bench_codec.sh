@@ -72,7 +72,7 @@ fi
 if [[ -z "${EXAMPLE_DIR:-}" || ! -f "$EXAMPLE_DIR/pipeline.yaml" || ! -d "$EXAMPLE_DIR/stages" ]]; then
     echo "ERROR: couldn't locate the two-stage-min example (need pipeline.yaml + stages/)."
     echo "  This bench folder is at: $HERE"
-    echo "  Fix: move bench/ into examples/two-stage-min/, or set EXAMPLE_DIR=/abs/path/to/examples/two-stage-min"
+    echo "  Fix: run from repo root as ./bench/bench_codec.sh, or set EXAMPLE_DIR=/abs/path/to/examples/two-stage-min"
     exit 1
 fi
 EXAMPLE_DIR="$(cd "$EXAMPLE_DIR" && pwd)"
@@ -104,7 +104,7 @@ transport_env() {
     [[ -n "$SPSC_RING_CAP" ]] && base="$base EPICO_SPSC_RING_CAP=$SPSC_RING_CAP"
     case "$1" in
         zeromq) echo "$base" ;;
-        mpmc)   echo "EPICO_INPROC_INGRESS=1 EPICO_EDGE_IMPL=ring $base" ;;
+        mpmc)   echo "EPICO_INPROC_INGRESS=1 EPICO_EDGE_IMPL=mpmc $base" ;;
         spsc)   echo "EPICO_INPROC_INGRESS=1 EPICO_EDGE_IMPL=spsc $base" ;;
         *)      echo "ERROR: unknown transport '$1'" >&2; exit 1 ;;
     esac

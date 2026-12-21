@@ -19,11 +19,13 @@
 //!   - prebuilt wasm: no scaffold needed, just referenced in runtime.yaml
 //!   - prebuilt wasm is also what old-format pipelines always produce
 
+use crate::compose::FusedArtifact;
 use crate::config::{MorphAction, NodeSpec, PipelineSpec, StageSource, StageSpec};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 /// Result of codegen: paths the caller needs to build and run.
+#[derive(Debug)]
 pub struct CodegenOutput {
     /// Path to the generated workspace Cargo.toml. Pass to `cargo build`.
     pub workspace_manifest: PathBuf,
@@ -39,6 +41,27 @@ pub struct CodegenOutput {
     /// generated per-pipeline agent crate's Cargo.toml. `cargo build` this for
     /// the host target and launch its binary instead of stock `master`.
     pub agent_manifest: Option<PathBuf>,
+    /// One entry per declared `fusible:` pair: its generated glue crate's
+    /// artifact and the composed component built from it (see `compose.rs`).
+    pub fused: Vec<FusedArtifact>,
+}
+
+impl CodegenOutput {
+    /// Every component the build produces for the runtime: the stages, then
+    /// the composed fused stages. This is the set AOT precompiles.
+    pub fn runtime_components(&self) -> Vec<(String, PathBuf)> {
+        let mut all = self.wasm_by_stage.clone();
+        all.extend(self.fused.iter().map(|f| (f.stage_name(), f.wasm.clone())));
+        all
+    }
+
+    /// The artifact-manifest entries: stage components plus glue components,
+    /// so `--no-build` can recompose without asking Cargo again.
+    fn manifest_entries(&self) -> Vec<(String, PathBuf)> {
+        let mut all = self.wasm_by_stage.clone();
+        all.extend(self.fused.iter().map(|f| (glue_manifest_key(&f.a, &f.b), f.glue_wasm.clone())));
+        all
+    }
 }
 
 /// The sdk_path is the absolute or relative path from target/epico/ to
@@ -50,6 +73,10 @@ pub fn generate(
     compile_mode: Option<&str>,
     cold_start_opt: bool,
 ) -> Result<CodegenOutput> {
+    crate::config::validate_effective(spec)?;
+    validate_dag(spec)?;
+    validate_codegen_identifiers(spec)?;
+
     std::fs::create_dir_all(output_dir)
         .with_context(|| format!("creating codegen dir {:?}", output_dir))?;
 
@@ -87,6 +114,13 @@ pub fn generate(
 
     let stages_root = output_dir.join("stages");
     std::fs::create_dir_all(&stages_root)?;
+    let current_dir = std::env::current_dir().context("resolving current directory")?;
+    let target_override = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+    let cargo_target_root = cargo_target_dir(
+        output_dir,
+        target_override.as_deref(),
+        &current_dir,
+    );
 
     for stage in &spec.stages {
         match &stage.source {
@@ -102,8 +136,7 @@ pub fn generate(
                 // Where cargo will produce the wasm. After `cargo build`
                 // this path will exist; before, the file is absent but
                 // the runtime.yaml still points here.
-                let wasm_path = output_dir
-                    .join("target")
+                let wasm_path = cargo_target_root
                     .join("wasm32-wasip2")
                     .join("release")
                     .join(format!("{}.wasm", crate_name));
@@ -117,16 +150,47 @@ pub fn generate(
         }
     }
 
-    // Emit workspace Cargo.toml only if we have Rust stages to build.
+    // One glue crate per declared fusible pair. The glue is what lets the pair
+    // be composed into a single component at build time (`compose.rs`). It
+    // depends only on the pair's types, not on the halves' sources, so prebuilt
+    // halves are composed the same way.
+    let mut fused: Vec<FusedArtifact> = Vec::new();
+    if !spec.fusible.is_empty() {
+        let fused_root = output_dir.join("fused");
+        std::fs::create_dir_all(&fused_root)?;
+        for (a, b) in &spec.fusible {
+            let stage_of = |name: &str| {
+                spec.stages.iter().find(|stage| stage.name == name).ok_or_else(|| {
+                    anyhow::anyhow!("fusible pair {a} -> {b} names unknown stage {name:?}")
+                })
+            };
+            let (stage_a, stage_b) = (stage_of(a)?, stage_of(b)?);
+            let crate_name = glue_crate_name(a, b);
+            let crate_dir = fused_root.join(&crate_name);
+            scaffold_glue_crate(&crate_dir, stage_a, stage_b, &spec.types, &wit_src)
+                .with_context(|| format!("scaffolding fusion glue for {a} -> {b}"))?;
+            workspace_members.push(format!("fused/{crate_name}"));
+            fused.push(FusedArtifact {
+                a: a.clone(),
+                b: b.clone(),
+                glue_wasm: cargo_target_root
+                    .join("wasm32-wasip2")
+                    .join("release")
+                    .join(format!("{crate_name}.wasm")),
+                wasm: fused_root.join(format!("{}.wasm", fused_component_stem(a, b))),
+            });
+            needs_build = true;
+        }
+    }
+
+    // Emit workspace Cargo.toml only if we have crates to build.
     let workspace_manifest = output_dir.join("Cargo.toml");
     if needs_build {
         write_workspace_cargo(&workspace_manifest, &workspace_members, project_root)?;
     }
 
-    // Emit runtime.yaml the agent can consume.
     let runtime_yaml_path = output_dir.join("runtime.yaml");
     write_runtime_yaml(&runtime_yaml_path, spec, &wasm_by_stage, compile_mode)?;
-    write_binary_schema_artifact(output_dir, spec)?;
 
     // The per-pipeline agent crate is now ALWAYS scaffolded: besides linking
     // native source/sink (option A), it carries the generated typed-dispatch
@@ -142,6 +206,7 @@ pub fn generate(
             project_root,
             &spec.stages,
             &spec.types,
+            &spec.fusible,
             cold_start_opt,
         )
         .context("scaffolding per-pipeline agent crate")?;
@@ -154,7 +219,181 @@ pub fn generate(
         wasm_by_stage,
         needs_build,
         agent_manifest,
+        fused,
     })
+}
+
+fn cargo_target_dir(
+    generated_workspace: &Path,
+    override_path: Option<&Path>,
+    process_current_dir: &Path,
+) -> PathBuf {
+    match override_path {
+        Some(path) if path.is_absolute() => path.to_path_buf(),
+        Some(path) => process_current_dir.join(path),
+        None => generated_workspace.join("target"),
+    }
+}
+
+/// Replace provisional `target/...` component locations with the exact paths
+/// Cargo reported in its compiler-artifact stream, then regenerate the runtime
+/// config so launch and validation consume those same files. This is what
+/// makes `CARGO_TARGET_DIR`, Cargo config overrides, and paths containing
+/// spaces work without guessing Cargo's output layout.
+pub fn apply_compiled_stage_artifacts(
+    output: &mut CodegenOutput,
+    spec: &PipelineSpec,
+    artifact_paths: &[PathBuf],
+    compile_mode: Option<&str>,
+) -> Result<()> {
+    let compiled_names = spec
+        .stages
+        .iter()
+        .filter(|stage| matches!(stage.source, StageSource::RustFile(_)))
+        .map(|stage| stage.name.clone())
+        .collect::<Vec<_>>();
+    resolve_compiled_stage_paths(
+        &mut output.wasm_by_stage,
+        &compiled_names,
+        artifact_paths,
+    )?;
+    for pair in &mut output.fused {
+        let label = format!("fusion glue {} -> {}", pair.a, pair.b);
+        pair.glue_wasm = find_wasm_artifact(&label, &glue_crate_name(&pair.a, &pair.b), artifact_paths)?;
+    }
+    persist_compiled_artifacts(&output.runtime_yaml, &output.manifest_entries())?;
+    write_runtime_yaml(
+        &output.runtime_yaml,
+        spec,
+        &output.wasm_by_stage,
+        compile_mode,
+    )
+}
+
+/// Restore the last Cargo-reported paths for `--no-build`. This also covers a
+/// target directory selected in `.cargo/config.toml`, which cannot be derived
+/// reliably without invoking Cargo again.
+pub fn reuse_compiled_stage_artifacts(
+    output: &mut CodegenOutput,
+    spec: &PipelineSpec,
+    compile_mode: Option<&str>,
+) -> Result<()> {
+    let persisted = load_compiled_artifacts(&output.runtime_yaml).with_context(|| {
+        "--no-build requires the artifact manifest from a prior successful `epico build`"
+    })?;
+    for stage in spec
+        .stages
+        .iter()
+        .filter(|stage| matches!(&stage.source, StageSource::RustFile(_)))
+    {
+        let path = persisted
+            .iter()
+            .find(|(name, _)| name == &stage.name)
+            .map(|(_, path)| path.clone())
+            .ok_or_else(|| anyhow::anyhow!(
+                "saved artifact manifest has no path for compiled stage `{}`",
+                stage.name
+            ))?;
+        let (_, current) = output
+            .wasm_by_stage
+            .iter_mut()
+            .find(|(name, _)| name == &stage.name)
+            .expect("generated stage has an artifact map entry");
+        *current = path;
+    }
+    for pair in &mut output.fused {
+        let key = glue_manifest_key(&pair.a, &pair.b);
+        pair.glue_wasm = persisted
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, path)| path.clone())
+            .ok_or_else(|| anyhow::anyhow!(
+                "saved artifact manifest has no glue for fusible pair {} -> {}; \
+                 run once without --no-build",
+                pair.a, pair.b
+            ))?;
+    }
+    write_runtime_yaml(
+        &output.runtime_yaml,
+        spec,
+        &output.wasm_by_stage,
+        compile_mode,
+    )
+}
+
+fn compiled_artifact_manifest_path(runtime_yaml: &Path) -> PathBuf {
+    runtime_yaml
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("compiled-artifacts.json")
+}
+
+fn persist_compiled_artifacts(
+    runtime_yaml: &Path,
+    artifacts: &[(String, PathBuf)],
+) -> Result<()> {
+    let destination = compiled_artifact_manifest_path(runtime_yaml);
+    let temporary = destination.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&temporary, serde_json::to_vec_pretty(artifacts)?)
+        .with_context(|| format!("writing artifact manifest {}", temporary.display()))?;
+    std::fs::rename(&temporary, &destination)
+        .with_context(|| format!("publishing artifact manifest {}", destination.display()))?;
+    Ok(())
+}
+
+fn load_compiled_artifacts(runtime_yaml: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let path = compiled_artifact_manifest_path(runtime_yaml);
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("reading artifact manifest {}", path.display()))?;
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("parsing artifact manifest {}", path.display()))
+}
+
+fn resolve_compiled_stage_paths(
+    wasm_by_stage: &mut [(String, PathBuf)],
+    compiled_stage_names: &[String],
+    artifact_paths: &[PathBuf],
+) -> Result<()> {
+    for logical_name in compiled_stage_names {
+        let resolved = find_wasm_artifact(
+            &format!("stage `{logical_name}`"),
+            &stage_crate_name(logical_name),
+            artifact_paths,
+        )?;
+        let (_, current_path) = wasm_by_stage
+            .iter_mut()
+            .find(|(name, _)| name == logical_name)
+            .ok_or_else(|| anyhow::anyhow!(
+                "internal error: compiled stage `{logical_name}` is absent from generated artifact map"
+            ))?;
+        *current_path = resolved;
+    }
+    Ok(())
+}
+
+/// The one `.wasm` Cargo reported for the crate whose target is `expected_stem`.
+fn find_wasm_artifact(label: &str, expected_stem: &str, artifact_paths: &[PathBuf]) -> Result<PathBuf> {
+    let matches = artifact_paths
+        .iter()
+        .filter(|path| {
+            path.extension().and_then(|extension| extension.to_str()) == Some("wasm")
+                && path.file_stem().and_then(|stem| stem.to_str()) == Some(expected_stem)
+        })
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [] => anyhow::bail!(
+            "Cargo did not report the wasm artifact for {label} (expected target `{expected_stem}`)"
+        ),
+        [path] => Ok((*path).clone()),
+        paths => anyhow::bail!(
+            "Cargo reported ambiguous wasm artifacts for {label}: {}",
+            paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
 }
 
 /// Generate the per-pipeline agent crate: a standalone host binary that links
@@ -167,6 +406,7 @@ fn scaffold_agent_crate(
     project_root: &Path,
     stages: &[StageSpec],
     types: &std::collections::BTreeMap<String, crate::config::TypeDef>,
+    fusible: &[(String, String)],
     cold_start_opt: bool,
 ) -> Result<()> {
     let src_dir = agent_dir.join("src");
@@ -207,7 +447,7 @@ serde_json = "1"
 # Typed dispatch: the generated structs derive wasmtime component traits.
 # MUST stay semver-compatible with master's wasmtime so cargo unifies them
 # into one copy (foreign-crate trait impls would not typecheck otherwise).
-wasmtime = {{ version = "26", features = ["component-model"] }}
+wasmtime = {{ version = "=26.0.1", features = ["component-model"] }}
 
 # Standalone crate: it lives under target/epico/ next to the generated stage
 # workspace, so declare an empty workspace table to keep Cargo from treating it
@@ -265,7 +505,7 @@ fn main() {{
 
     // Generated typed-dispatch module: concrete structs per YAML record +
     // FromEvent/ToEvent impls + per-stage registry.
-    let typed_rs = emit_typed_dispatch(stages, types);
+    let typed_rs = emit_typed_dispatch(stages, types, fusible);
     std::fs::write(src_dir.join("typed_dispatch.rs"), typed_rs)
         .context("writing agent typed_dispatch.rs")?;
 
@@ -275,7 +515,7 @@ fn main() {{
 /// Cargo-compatible crate name derived from stage name. Rust crate names
 /// can't contain dashes in the name field — well, they can, but they
 /// resolve to underscores in `extern crate`. Be explicit: force snake_case.
-fn stage_crate_name(stage_name: &str) -> String {
+pub(crate) fn stage_crate_name(stage_name: &str) -> String {
     let mut out = String::with_capacity(stage_name.len() + 6);
     out.push_str("stage_");
     for ch in stage_name.chars() {
@@ -286,6 +526,147 @@ fn stage_crate_name(stage_name: &str) -> String {
         }
     }
     out
+}
+
+fn dispatcher_name(stage_name: &str) -> String {
+    format!("dispatch-{}", stage_name.trim_start_matches("fn-"))
+}
+
+/// Validate every generated namespace before creating the output directory.
+/// The generator intentionally rejects collisions instead of trying to append
+/// unstable suffixes: the logical name remains the clear source of artifact
+/// identity and an invalid pipeline cannot overwrite an earlier stage.
+fn validate_codegen_identifiers(spec: &PipelineSpec) -> Result<()> {
+    use std::collections::HashMap;
+
+    fn register(
+        seen: &mut HashMap<String, String>,
+        namespace: &str,
+        source: &str,
+        generated: String,
+    ) -> Result<()> {
+        if let Some(previous) = seen.insert(generated.clone(), source.to_string()) {
+            anyhow::bail!(
+                "generated {namespace} collision: {previous:?} and {source:?} both map to {generated:?}"
+            );
+        }
+        Ok(())
+    }
+
+    let mut crates = HashMap::new();
+    let mut dispatchers = HashMap::new();
+    let mut portable_paths = HashMap::new();
+    for stage in &spec.stages {
+        let valid_stage = !stage.name.is_empty()
+            && stage
+                .name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if !valid_stage {
+            anyhow::bail!(
+                "stage name {:?} must contain only ASCII alphanumerics, '_' or '-'",
+                stage.name
+            );
+        }
+        register(
+            &mut portable_paths,
+            "case-insensitive filesystem stage path",
+            &stage.name,
+            stage.name.to_ascii_lowercase(),
+        )?;
+        register(
+            &mut dispatchers,
+            "dispatcher name",
+            &stage.name,
+            dispatcher_name(&stage.name),
+        )?;
+        if matches!(stage.source, StageSource::RustFile(_)) {
+            register(
+                &mut crates,
+                "stage crate/artifact path",
+                &stage.name,
+                stage_crate_name(&stage.name),
+            )?;
+        }
+    }
+
+    let mut fusible_pairs = HashMap::new();
+    for (a, b) in &spec.fusible {
+        let fused_name = epico_engine::spec::fused_stage_name(a, b);
+        register(&mut fusible_pairs, "fused stage name", &format!("{a}->{b}"), fused_name.clone())?;
+        if portable_paths.contains_key(&fused_name.to_ascii_lowercase()) {
+            anyhow::bail!("fused stage name {fused_name:?} collides with an existing stage");
+        }
+    }
+
+    let mut wit_types = HashMap::new();
+    let mut rust_types = HashMap::new();
+    for (type_name, typedef) in &spec.types {
+        let wit_name = to_wit_ident(type_name);
+        validate_wit_ident("type", type_name, &wit_name)?;
+        register(&mut wit_types, "WIT type", type_name, wit_name)?;
+
+        let rust_name = camel_case(type_name);
+        if !is_rust_identifier(&rust_name) || is_rust_keyword(&rust_name) {
+            anyhow::bail!(
+                "type name {type_name:?} maps to invalid generated Rust type {rust_name:?}"
+            );
+        }
+        register(&mut rust_types, "Rust type", type_name, rust_name)?;
+
+        let mut wit_fields = HashMap::new();
+        for field_name in typedef.fields.keys() {
+            if !is_rust_identifier(field_name) || is_rust_keyword(field_name) {
+                anyhow::bail!(
+                    "type {type_name:?} field {field_name:?} is not a supported Rust field identifier; use snake_case and avoid Rust keywords"
+                );
+            }
+            let wit_field = to_wit_ident(field_name);
+            validate_wit_ident("field", field_name, &wit_field)?;
+            register(
+                &mut wit_fields,
+                &format!("WIT field in type {type_name:?}"),
+                field_name,
+                wit_field,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_wit_ident(kind: &str, source: &str, generated: &str) -> Result<()> {
+    let valid = !generated.is_empty()
+        && generated.split('-').all(|part| {
+            let mut chars = part.chars();
+            matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
+                && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        });
+    if !valid {
+        anyhow::bail!(
+            "{kind} name {source:?} maps to invalid WIT identifier {generated:?}; use lowercase snake_case or kebab-case words beginning with a letter"
+        );
+    }
+    Ok(())
+}
+
+fn is_rust_identifier(value: &str) -> bool {
+    let mut chars = value.chars();
+    matches!(chars.next(), Some(c) if c == '_' || c.is_ascii_alphabetic())
+        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
+}
+
+fn is_rust_keyword(value: &str) -> bool {
+    matches!(
+        value,
+        "as" | "break" | "const" | "continue" | "crate" | "else" | "enum" |
+        "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let" |
+        "loop" | "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return" |
+        "self" | "Self" | "static" | "struct" | "super" | "trait" | "true" |
+        "type" | "unsafe" | "use" | "where" | "while" | "async" | "await" |
+        "dyn" | "abstract" | "become" | "box" | "do" | "final" | "macro" |
+        "override" | "priv" | "typeof" | "unsized" | "virtual" | "yield" | "try"
+    )
 }
 
 /// Generate one stage crate: Cargo.toml + wit/world.wit + src/lib.rs.
@@ -514,50 +895,6 @@ fn make_typed_stage_wit(
     let mut wit = String::with_capacity(2048);
     wit.push_str("// GENERATED per-stage typed WIT. Do not edit.\n");
     wit.push_str("package epico:pipeline@0.1.0;\n\n");
-
-    wit.push_str("interface types {\n");
-
-    // Emit input record.
-    emit_record(&mut wit, &in_wit_name, in_type);
-
-    // Emit output record only if it differs from input.
-    if stage.input_type != stage.output_type {
-        emit_record(&mut wit, &out_wit_name, out_type);
-    }
-
-    // Bench-ctx is always the same — infrastructure, not user-defined.
-    wit.push_str(
-        "    record bench-ctx {\n\
-         \x20       bench-ts-wall: option<f64>,\n\
-         \x20       bench-ts:      option<f64>,\n\
-         \x20       bench-seq:     option<u64>,\n\
-         \x20       bench-hops:    list<bench-hop>,\n\
-         \x20   }\n\
-         \x20   record bench-hop {\n\
-         \x20       stage:    string,\n\
-         \x20       enter-ts: f64,\n\
-         \x20       exit-ts:  f64,\n\
-         \x20   }\n",
-    );
-    wit.push_str("}\n\n");
-
-    // Process interface — uses the concrete types.
-    wit.push_str("interface process {\n");
-    wit.push_str(&format!(
-        "    use types.{{{in_wit}, {out_wit}, bench-ctx}};\n",
-        in_wit = in_wit_name,
-        out_wit = if stage.input_type == stage.output_type {
-            // Same type for in and out — only one use needed.
-            "bench-ctx".to_string() // already in the use, skip duplicate
-        } else {
-            out_wit_name.clone()
-        },
-    ));
-    // Fix the use statement to always include exactly the right set.
-    // Rebuild it cleanly:
-    wit.clear();
-    wit.push_str("// GENERATED per-stage typed WIT. Do not edit.\n");
-    wit.push_str("package epico:pipeline@0.1.0;\n\n");
     wit.push_str("interface types {\n");
     emit_record(&mut wit, &in_wit_name, in_type);
     if stage.input_type != stage.output_type {
@@ -616,6 +953,7 @@ fn make_typed_stage_wit(
 fn emit_typed_dispatch(
     stages: &[StageSpec],
     types: &std::collections::BTreeMap<String, crate::config::TypeDef>,
+    fusible: &[(String, String)],
 ) -> String {
     use std::collections::BTreeSet;
 
@@ -673,19 +1011,22 @@ fn emit_typed_dispatch(
         // FromEvent
         out.push_str(&format!(
             "impl FromEvent for {struct_name} {{\n\
-             \x20   fn from_event(v: &dyn EventView) -> Self {{\n\
-             \x20       Self {{\n"
+             \x20   fn from_event(v: &dyn EventView) -> epico_master::typed::EventResult<Self> {{\n\
+             \x20       Ok(Self {{\n"
         ));
         for (fname, ftype) in &td.fields {
             let (_rust_ty, optional, kind) = yaml_type_to_rust(ftype);
             let getter = format!("v.{kind}_field(\"{fname}\")");
             if optional {
-                out.push_str(&format!("            {fname}: {getter},\n"));
+                out.push_str(&format!("            {fname}: {getter}?,\n"));
             } else {
-                out.push_str(&format!("            {fname}: {getter}.unwrap_or_default(),\n"));
+                out.push_str(&format!(
+                    "            {fname}: {getter}?.ok_or_else(|| \
+                     epico_master::typed::missing_required_field(\"{fname}\"))?,\n"
+                ));
             }
         }
-        out.push_str("        }\n    }\n}\n\n");
+        out.push_str("        })\n    }\n}\n\n");
 
         // ToEvent
         out.push_str(&format!(
@@ -732,6 +1073,29 @@ fn emit_typed_dispatch(
             "    m.insert(\"{name}\".to_string(), \
              Arc::new(TypedStage::<{in_s}, {out_s}>::new()));\n",
             name = st.name,
+        ));
+    }
+    // A composed fused stage is one component `a.in -> b.out`, registered
+    // under its physical name (master's `fused_stage_name`) so it runs typed.
+    for (a, b) in fusible {
+        let (Some(sa), Some(sb)) = (
+            stages.iter().find(|st| &st.name == a),
+            stages.iter().find(|st| &st.name == b),
+        ) else {
+            continue;
+        };
+        if legacy(sa)
+            || legacy(sb)
+            || !types.contains_key(&sa.input_type)
+            || !types.contains_key(&sb.output_type)
+        {
+            continue;
+        }
+        out.push_str(&format!(
+            "    m.insert(\"{a}_{b}\".to_string(), \
+             Arc::new(TypedStage::<{in_s}, {out_s}>::new()));\n",
+            in_s = camel_case(&sa.input_type),
+            out_s = camel_case(&sb.output_type),
         ));
     }
     out.push_str("    m\n}\n");
@@ -807,7 +1171,7 @@ fn yaml_type_to_wit(s: &str) -> String {
     let (base, optional) = if let Some(inner) = s.strip_suffix('?') {
         (inner, true)
     } else {
-        (s.as_ref(), false)
+        (s, false)
     };
     let wit_base = match base {
         "string" | "str" => "string",
@@ -833,22 +1197,238 @@ fn to_wit_ident(s: &str) -> String {
     s.replace('_', "-")
 }
 
+// ── Fusion glue ──────────────────────────────────────────────────────────────
+//
+// For each declared `fusible: a -> b` the build generates one glue component
+// and composes it with both halves into a single component (`compose.rs`):
+//
+//   world chain {
+//       import first:  <a's process-event: A_in  -> A_out>
+//       import second: <b's process-event: A_out -> B_out>
+//       import fuse-trace;
+//       export process;                     // A_in -> B_out
+//   }
+//
+// `first`/`second` are named imports with inline interfaces because a world
+// cannot import the same interface twice. Instance subtyping lets each half's
+// exported `epico:pipeline/process` satisfy them.
+
+fn crate_safe(name: &str) -> String {
+    name.chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch.to_ascii_lowercase() } else { '_' })
+        .collect()
+}
+
+/// Cargo crate (and target) name of the glue for `a -> b`.
+fn glue_crate_name(a: &str, b: &str) -> String {
+    format!("glue_{}_to_{}", crate_safe(a), crate_safe(b))
+}
+
+/// File stem of the composed component for `a -> b`.
+fn fused_component_stem(a: &str, b: &str) -> String {
+    format!("{}_to_{}", crate_safe(a), crate_safe(b))
+}
+
+/// Artifact-manifest key of the glue for `a -> b`. Cannot collide with a stage
+/// name, which is a WIT-safe identifier.
+fn glue_manifest_key(a: &str, b: &str) -> String {
+    format!("glue:{a}->{b}")
+}
+
+/// The host-provided interface the glue calls between halves. The host stamps
+/// the time of each call, which splits the one host-timed call to the fused
+/// component back into one hop per logical stage.
+const FUSE_TRACE_WIT: &str = "\
+interface fuse-trace {
+    // Half `half` (0-based) has returned and the next half is about to run.
+    boundary: func(half: u32);
+}
+";
+
+/// Generate one glue crate: Cargo.toml + wit/world.wit + src/lib.rs.
+fn scaffold_glue_crate(
+    crate_dir: &Path,
+    a: &StageSpec,
+    b: &StageSpec,
+    types: &std::collections::BTreeMap<String, crate::config::TypeDef>,
+    wit_src: &Path,
+) -> Result<()> {
+    std::fs::create_dir_all(crate_dir.join("src"))?;
+    std::fs::create_dir_all(crate_dir.join("wit"))?;
+    let shared = std::fs::read_to_string(wit_src)
+        .with_context(|| format!("reading shared WIT {:?}", wit_src))?;
+    let (wit, rust_types) = make_glue_wit(a, b, types, &shared)?;
+    std::fs::write(crate_dir.join("wit").join("world.wit"), wit)
+        .context("writing glue world.wit")?;
+
+    let crate_name = glue_crate_name(&a.name, &b.name);
+    std::fs::write(
+        crate_dir.join("Cargo.toml"),
+        format!(
+            "# GENERATED by epico-cli: fusion glue for `{a} -> {b}`. Do not edit.\n\
+             [package]\n\
+             name = \"{crate_name}\"\n\
+             version = \"0.1.0\"\n\
+             edition = \"2021\"\n\n\
+             [lib]\n\
+             crate-type = [\"cdylib\"]\n\n\
+             [dependencies]\n\
+             wit-bindgen = \"0.34\"\n",
+            a = a.name,
+            b = b.name,
+        ),
+    )?;
+
+    let [input, output] = rust_types;
+    let types_mod = "epico::pipeline::types";
+    std::fs::write(
+        crate_dir.join("src").join("lib.rs"),
+        format!(
+            r#"// GENERATED by epico-cli: fusion glue for `{a} -> {b}`. Do not edit.
+//
+// Composed at build time with both halves into one component: `first` is
+// `{a}`'s exported `process`, `second` is `{b}`'s.
+
+wit_bindgen::generate!({{ world: "chain", path: "wit" }});
+
+struct Glue;
+
+impl exports::epico::pipeline::process::Guest for Glue {{
+    fn process_event(
+        ev: {types_mod}::{input},
+        bench: {types_mod}::BenchCtx,
+    ) -> ({types_mod}::{output}, {types_mod}::BenchCtx) {{
+        // The host owns the benchmark context: each half sees the host's copy,
+        // as on the host-chained path, and the copies they return are ignored.
+        let (mid, _) = first::process_event(&ev, &bench);
+        epico::pipeline::fuse_trace::boundary(0);
+        second::process_event(&mid, &bench)
+    }}
+}}
+
+export!(Glue);
+"#,
+            a = a.name,
+            b = b.name,
+        ),
+    )?;
+    Ok(())
+}
+
+/// The glue's WIT, plus the Rust names wit-bindgen gives its input and output
+/// records. The `types` interface declares every record either half uses, so
+/// it is a superset of each half's own `types` import.
+fn make_glue_wit(
+    a: &StageSpec,
+    b: &StageSpec,
+    types: &std::collections::BTreeMap<String, crate::config::TypeDef>,
+    shared_wit: &str,
+) -> Result<(String, [String; 2])> {
+    let legacy = |st: &StageSpec| {
+        types.is_empty() || (st.input_type == "event" && st.output_type == "event")
+    };
+    let mut wit = String::with_capacity(2048);
+    wit.push_str("// GENERATED fusion-glue WIT. Do not edit.\n");
+    let (input, mid, output) = match (legacy(a), legacy(b)) {
+        (true, true) => {
+            wit.push_str(wit_before_worlds(shared_wit));
+            ("event".to_string(), "event".to_string(), "event".to_string())
+        }
+        (false, false) => {
+            if a.output_type != b.input_type {
+                anyhow::bail!(
+                    "fusible pair {} -> {}: {} emits `{}` but {} consumes `{}`",
+                    a.name, b.name, a.name, a.output_type, b.name, b.input_type
+                );
+            }
+            let (input, mid, output) = (
+                to_wit_ident(&a.input_type),
+                to_wit_ident(&a.output_type),
+                to_wit_ident(&b.output_type),
+            );
+            wit.push_str("package epico:pipeline@0.1.0;\n\ninterface types {\n");
+            let mut emitted: Vec<&str> = Vec::new();
+            for name in [&a.input_type, &a.output_type, &b.output_type] {
+                if emitted.contains(&name.as_str()) {
+                    continue;
+                }
+                let typedef = types.get(name).ok_or_else(|| {
+                    anyhow::anyhow!("type {name:?} of fusible pair {} -> {} not found in types:", a.name, b.name)
+                })?;
+                emit_record(&mut wit, &to_wit_ident(name), typedef);
+                emitted.push(name);
+            }
+            wit.push_str(
+                "    record bench-ctx {\n\
+                 \x20       bench-ts-wall: option<f64>,\n\
+                 \x20       bench-ts:      option<f64>,\n\
+                 \x20       bench-seq:     option<u64>,\n\
+                 \x20       bench-hops:    list<bench-hop>,\n\
+                 \x20   }\n\
+                 \x20   record bench-hop {\n\
+                 \x20       stage:    string,\n\
+                 \x20       enter-ts: f64,\n\
+                 \x20       exit-ts:  f64,\n\
+                 \x20   }\n}\n\n",
+            );
+            wit.push_str(&format!(
+                "interface process {{\n{}}}\n\n",
+                process_event_decl(&input, &output, "    ")
+            ));
+            (input, mid, output)
+        }
+        _ => anyhow::bail!(
+            "fusible pair {} -> {} mixes the legacy `event` record with typed records",
+            a.name, b.name
+        ),
+    };
+
+    wit.push('\n');
+    wit.push_str(FUSE_TRACE_WIT);
+    wit.push_str(&format!(
+        "\nworld chain {{\n\
+         \x20   import first: interface {{\n{first}    }}\n\
+         \x20   import second: interface {{\n{second}    }}\n\
+         \x20   import fuse-trace;\n\
+         \x20   export process;\n}}\n",
+        first = process_event_decl(&input, &mid, "        "),
+        second = process_event_decl(&mid, &output, "        "),
+    ));
+    Ok((wit, [camel_case(&input), camel_case(&output)]))
+}
+
+/// `use` line plus `process-event` declaration for `input -> output`.
+fn process_event_decl(input: &str, output: &str, indent: &str) -> String {
+    let uses = if input == output {
+        format!("{input}, bench-ctx")
+    } else {
+        format!("{input}, {output}, bench-ctx")
+    };
+    format!(
+        "{indent}use types.{{{uses}}};\n\
+         {indent}process-event: func(ev: {input}, bench: bench-ctx) -> tuple<{output}, bench-ctx>;\n"
+    )
+}
+
+/// The shared WIT up to (not including) its first `world` declaration.
+fn wit_before_worlds(shared: &str) -> &str {
+    let mut cut = shared.len();
+    let mut offset = 0;
+    for line in shared.split_inclusive('\n') {
+        if line.trim_start().starts_with("world ") {
+            cut = offset;
+            break;
+        }
+        offset += line.len();
+    }
+    &shared[..cut]
+}
+
 /// Legacy fallback: strip multi-world declarations from shared WIT,
 /// add a single `world stage { export process; }`.
 fn make_stage_wit_legacy(shared: &str) -> String {
-    let mut cut = shared.len();
-    for (i, line) in shared.lines().enumerate() {
-        if line.trim_start().starts_with("world ") {
-            cut = shared
-                .lines()
-                .take(i)
-                .map(|l| l.len() + 1)
-                .sum();
-            break;
-        }
-    }
     let mut out = String::with_capacity(shared.len() + 128);
-    out.push_str(&shared[..cut]);
+    out.push_str(wit_before_worlds(shared));
     out.push_str(
         "\nworld stage {\n    export process;\n}\n",
     );
@@ -912,14 +1492,13 @@ fn write_runtime_yaml(
     wasm_by_stage: &[(String, PathBuf)],
     compile_mode: Option<&str>,
 ) -> Result<()> {
-    // Topology validation (M1). Arbitrary DAGs are supported; what is
-    // rejected here is what the runtime genuinely cannot express yet.
-    // (Edge endpoints and per-edge type compatibility were already checked
-    // at parse time in config.rs.)
+    use epico_engine::spec::{
+        ipc_endpoint, DispatcherConfig, EdgeSpec, FusedComponent, MorphSpec, PipelineStage,
+        RuntimeConfig, StageSlo,
+    };
+
     validate_dag(spec)?;
 
-    // Build a node lookup. Every stage's placement is guaranteed valid
-    // by the parser, so unwrap_or here is impossible to hit in practice.
     let node_by_name: std::collections::HashMap<&str, &NodeSpec> =
         spec.nodes.iter().map(|n| (n.name.as_str(), n)).collect();
     let node_for = |stage_idx: usize| -> &NodeSpec {
@@ -929,85 +1508,44 @@ fn write_runtime_yaml(
             .copied()
             .expect("stage placement references a node that doesn't exist — parser bug")
     };
+    let tcp_endpoint = |host: &str, port: u16| -> String { format!("tcp://{host}:{port}") };
 
-    // Endpoint resolution. Every dispatcher lives on its stage's node,
-    // so its IPC endpoint is bound on that node. A worker reading from
-    // its own dispatcher is always same-host (IPC). A worker writing to
-    // the next stage's dispatcher is IPC if the two stages are on the
-    // same node, TCP otherwise. The `force_tcp` knob on a node flips
-    // every edge touching that node to TCP — useful for debugging.
-    //
-    // IPC naming matches the dispatcher's own bind path, which is
-    // derived from its `--name` argument:
-    //   ipc:///tmp/epico-dispatch-<bare>-{push,pull,ctrl}
-    let ipc_endpoint = |dispatch_name: &str, kind: &str| -> String {
-        format!("ipc:///tmp/epico-{}-{}", dispatch_name, kind)
-    };
-    let tcp_endpoint = |host: &str, port: u16| -> String {
-        format!("tcp://{}:{}", host, port)
-    };
+    // Identify the unique in-degree-0 entry stage (do NOT assume stages[0]).
+    let entry_stage_name: Option<&str> = spec
+        .stages
+        .iter()
+        .find(|s| !spec.edges.iter().any(|(_, to)| to == &s.name))
+        .map(|s| s.name.as_str());
 
-    let mut dispatchers = String::new();
-    let mut pipeline = String::new();
-    let mut nodes_block = String::new();
-
-    nodes_block.push_str("nodes:\n");
-    for n in &spec.nodes {
-        nodes_block.push_str(&format!(
-            "  - name: {name}\n    host: {host}\n    force_tcp: {ft}\n",
-            name = n.name,
-            host = n.host,
-            ft = n.force_tcp,
-        ));
-    }
-
-    dispatchers.push_str("dispatchers:\n");
-    pipeline.push_str("pipeline:\n");
+    let mut dispatchers = Vec::with_capacity(spec.stages.len());
+    let mut pipeline = Vec::with_capacity(spec.stages.len());
 
     for (i, stage) in spec.stages.iter().enumerate() {
         let push_port = spec.port_base + (i as u16) * 3;
         let pull_port = push_port + 1;
         let ctrl_port = push_port + 2;
-        let dispatch_name = format!("dispatch-{}", stage.name.trim_start_matches("fn-"));
+        let dispatch_name = dispatcher_name(&stage.name);
 
-        // Stage 0 is the pipeline's entry point. Its dispatcher binds at
-        // `spec.ingress` — always, no fallback. We propagate that to the
-        // agent via a `push_uri:` field on the dispatcher entry (new,
-        // honored by the runtime post-change) and additionally align the
-        // legacy `push_port:` field when the URI is TCP so the YAML stays
-        // internally consistent. For IPC ingress the `push_port` value is
-        // irrelevant to the runtime — the dispatcher ignores it when
-        // `push_uri` is set — but we keep the auto-allocated value there
-        // to avoid a port of 0 showing up in the generated file.
-        let (effective_push_port, push_uri_line) = if i == 0 {
-            let uri = &spec.ingress;
-            let port = port_from_tcp_uri(uri).unwrap_or(push_port);
-            (port, format!("    push_uri: {}\n", uri))
+        let is_entry = entry_stage_name == Some(stage.name.as_str());
+        let (effective_push_port, push_uri) = if is_entry {
+            let uri = spec.ingress.clone();
+            let port = port_from_tcp_uri(&uri).unwrap_or(push_port);
+            (port, Some(uri))
         } else {
-            (push_port, String::new())
+            (push_port, None)
         };
 
-        dispatchers.push_str(&format!(
-            "  - name: {dispatch_name}\n\
-             \x20   push_port: {push_port}\n\
-             \x20   pull_port: {pull_port}\n\
-             \x20   ctrl_port: {ctrl_port}\n\
-             \x20   placement: {placement}\n\
-             \x20   credit_window: {credit_window}\n\
-             \x20   batch_events: {batch_events}\n\
-             {push_uri}",
-            dispatch_name = dispatch_name,
-            push_port = effective_push_port,
-            pull_port = pull_port,
-            ctrl_port = ctrl_port,
-            placement = stage.placement,
-            credit_window = spec.credit_window,
-            batch_events = spec.batch_events,
-            push_uri = push_uri_line,
-        ));
+        dispatchers.push(DispatcherConfig {
+            name: dispatch_name.clone(),
+            ctrl_port,
+            push_port: Some(effective_push_port),
+            pull_port: Some(pull_port),
+            push_uri,
+            credit_window: spec.credit_window,
+            batch_events: spec.batch_events,
+            placement: stage.placement.clone(),
+        });
 
-        // Input endpoint: this stage's worker reads from this stage's
-        // dispatcher. Always same-host (they co-locate by construction).
         let my_node = node_for(i);
         let input = if my_node.force_tcp {
             tcp_endpoint(&my_node.host, pull_port)
@@ -1015,15 +1553,6 @@ fn write_runtime_yaml(
             ipc_endpoint(&dispatch_name, "pull")
         };
 
-        // Output endpoints: one per out-edge of this stage, in `edges:`
-        // declaration order (the runtime relies on that alignment). A stage
-        // with no out-edge is a sink and writes to the collector.
-        //
-        // Pre-M1 this was derived from the ARRAY INDEX (`i+1 == len` →
-        // collector, else stage[i+1]'s dispatcher), which ignored the
-        // `edges:` block entirely — arbitrary DAGs parsed fine and then ran
-        // as a straight line. For a linear pipeline both derivations produce
-        // identical URIs, so generated YAML is unchanged for existing runs.
         let succ_indices: Vec<usize> = spec
             .edges
             .iter()
@@ -1039,10 +1568,7 @@ fn write_runtime_yaml(
                 .map(|&j| {
                     let next = node_for(j);
                     let next_push = spec.port_base + (j as u16) * 3;
-                    let next_dispatch_name = format!(
-                        "dispatch-{}",
-                        spec.stages[j].name.trim_start_matches("fn-")
-                    );
+                    let next_dispatch_name = dispatcher_name(&spec.stages[j].name);
                     if my_node.name == next.name && !my_node.force_tcp && !next.force_tcp {
                         ipc_endpoint(&next_dispatch_name, "push")
                     } else {
@@ -1051,219 +1577,118 @@ fn write_runtime_yaml(
                 })
                 .collect()
         };
-        // `output:` (singular) stays for backward compatibility with any
-        // consumer of the generated file; `outputs:` is what the runtime reads.
-        let output = outputs[0].clone();
-        // Four-space indent to match the sibling keys in the stage block.
-        let outputs_line = format!(
-            "    outputs: [{}]\n",
-            outputs.join(", ")
-        );
 
-        let wasm_path = &wasm_by_stage[i].1;
         let scaling = &stage.scaling;
-        pipeline.push_str(&format!(
-            "  - name: {name}\n\
-             \x20   wasm: {wasm}\n\
-             \x20   placement: {placement}\n\
-             \x20   input: {input}\n\
-             \x20   output: {output}\n\
-             {outputs_line}\
-             \x20   slo:\n\
-             \x20     p99_ms: {p99}\n\
-             \x20     min_replicas: {min}\n\
-             \x20     max_replicas: {max}\n\
-             \x20     queue_up: {qu}\n\
-             \x20     queue_down: {qd}\n\
-             \x20     cooldown_up_s: {cu}\n\
-             \x20     cooldown_down_s: {cd}\n",
-            name = stage.name,
-            wasm = wasm_path.display(),
-            placement = stage.placement,
-            input = input,
-            output = output,
-            outputs_line = outputs_line,
-            p99 = scaling.p99_ms,
-            min = scaling.min_replicas,
-            max = scaling.max_replicas,
-            qu = scaling.queue_up,
-            qd = scaling.queue_down,
-            cu = scaling.cooldown_up_s,
-            cd = scaling.cooldown_down_s,
-        ));
+        pipeline.push(PipelineStage {
+            name: stage.name.clone(),
+            input,
+            output: outputs.first().cloned(),
+            outputs,
+            wasm: Some(wasm_by_stage[i].1.display().to_string()),
+            slo: StageSlo {
+                p99_ms: Some(scaling.p99_ms),
+                min_replicas: scaling.min_replicas,
+                max_replicas: scaling.max_replicas,
+                queue_up: Some(scaling.queue_up),
+                queue_down: Some(scaling.queue_down),
+                replica_capacity_eps: None,
+                cooldown_up_s: Some(scaling.cooldown_up_s),
+                cooldown_down_s: Some(scaling.cooldown_down_s),
+                calm_window: None,
+            },
+            placement: stage.placement.clone(),
+            fused_from: Vec::new(),
+            composed_wasm: None,
+        });
     }
 
-    let compile_mode_line = compile_mode
-        .map(|m| format!("compile_mode: {}\n", m))
-        .unwrap_or_default();
+    let fused_dir = path
+        .parent()
+        .context("runtime.yaml has no parent directory")?
+        .join("fused");
+    let fused_components: Vec<FusedComponent> = spec
+        .fusible
+        .iter()
+        .map(|(a, b)| FusedComponent {
+            a: a.clone(),
+            b: b.clone(),
+            wasm: fused_dir
+                .join(format!("{}.wasm", fused_component_stem(a, b)))
+                .display()
+                .to_string(),
+        })
+        .collect();
 
-    // Source fan-in width only emitted when set, so the host keeps its own
-    // default (and the EPICO_SOURCE_THREADS override) when YAML is silent.
-    let source_threads_line = spec
-        .source_threads
-        .map(|n| format!("source_threads: {}\n", n))
-        .unwrap_or_default();
+    let morphs: Vec<MorphSpec> = spec
+        .morphs
+        .iter()
+        .map(|m| match &m.action {
+            MorphAction::Fuse(a, b) => MorphSpec {
+                at_s: m.at_s,
+                fuse: Some(vec![a.clone(), b.clone()]),
+                split: None,
+                identity: None,
+            },
+            MorphAction::Split(name) => MorphSpec {
+                at_s: m.at_s,
+                fuse: None,
+                split: Some(name.clone()),
+                identity: None,
+            },
+            MorphAction::Identity(nm) => MorphSpec {
+                at_s: m.at_s,
+                fuse: None,
+                split: None,
+                identity: Some(nm.clone()),
+            },
+        })
+        .collect();
 
-    // Logical topology. The runtime needs to know WHICH STAGE each output
-    // feeds (endpoint URIs alone don't say), so the edge list ships alongside
-    // the endpoints. Absent `edges:` makes the agent fall back to the linear
-    // chain implied by `pipeline` order.
-    let mut edges_block = String::from("edges:\n");
-    for (from, to) in &spec.edges {
-        edges_block.push_str(&format!("  - from: {from}\n    to:   {to}\n"));
-    }
-
-    // Pre-declared physical alternatives (M2). The agent widens the affected
-    // replica-index spaces at boot for each pair, which is what lets a fused
-    // replica bind valid consumer/producer indices with no runtime mesh swap.
-    // Emitted only when non-empty so unchanged pipelines produce byte-identical
-    // runtime.yaml.
-    let mut fusible_block = String::new();
-    if !spec.fusible.is_empty() {
-        fusible_block.push_str("fusible:\n");
-        for (a, b) in &spec.fusible {
-            fusible_block.push_str(&format!("  - [{a}, {b}]\n"));
-        }
-        fusible_block.push('\n');
-    }
-
-    // Deterministic morph schedule. Morphs at KNOWN instants are what make
-    // break-even measurable; a controller deciding for itself is a later
-    // producer of the same requests.
-    let mut morphs_block = String::new();
-    if !spec.morphs.is_empty() {
-        morphs_block.push_str("morphs:\n");
-        for m in &spec.morphs {
-            let action = match &m.action {
-                MorphAction::Fuse(a, b)   => format!("fuse: [{a}, {b}]"),
-                MorphAction::Split(name)  => format!("split: {name}"),
-                MorphAction::Identity(nm) => format!("identity: {nm}"),
-            };
-            morphs_block.push_str(&format!("  - {{ at_s: {}, {action} }}\n", m.at_s));
-        }
-        morphs_block.push('\n');
-    }
-
-    // The cost-model controller — the alternative producer of those same
-    // requests. Emitted only when a pipeline declares one, and only the knobs
-    // it actually set: every omitted field falls back to the agent's
-    // measurement-derived default, and writing those out here would freeze a
-    // copy of them into every generated runtime.yaml.
-    let mut controller_block = String::new();
-    if let Some(c) = spec.controller.as_ref() {
-        controller_block.push_str("controller:\n");
-        controller_block.push_str(&format!("  enabled: {}\n", c.enabled));
-        for (name, v) in [
-            ("period_s",              c.period_s),
-            ("alpha",                 c.alpha),
-            ("cooldown_fuse_s",       c.cooldown_fuse_s),
-            ("cooldown_split_s",      c.cooldown_split_s),
-            ("significance_floor_us", c.significance_floor_us),
-            ("min_rate_eps",          c.min_rate_eps),
-        ] {
-            if let Some(v) = v {
-                controller_block.push_str(&format!("  {name}: {v}\n"));
-            }
-        }
-        if let Some(w) = c.window_s {
-            controller_block.push_str(&format!("  window_s: {w}\n"));
-        }
-        controller_block.push('\n');
-    }
-
-    let combined = format!(
-        "# GENERATED by epico-cli from pipeline.yaml. Do not edit directly.\n\
-         # Source package: {pkg}\n\n\
-         this_host: {this_host}\n\
-         ingress:   {ingress}\n\
-         collector: {collector}\n\
-         resource_sample_interval_ms: {rsi}\n\
-         event_format: {event_format}\n\
-         source_format: {source_format}\n\
-         ingress_mode: {ingress_mode}\n\
-         edge_impl: {edge_impl}\n\
-         spsc_ring_cap: {spsc_ring_cap}\n\
-         {st}\
-         {cm}\n\
-         {nodes}\n\
-         {e}\n\
-         {fus}\
-         {mor}\
-         {ctl}\
-         {d}\n\
-         {p}",
-        pkg = spec.package,
-        this_host = spec.this_host,
-        ingress = spec.ingress,
-        collector = spec.collector,
-        rsi = spec.resource_sample_interval_ms,
-        event_format = spec.event_format,
-        source_format = spec.source_format,
-        ingress_mode = spec.ingress_mode,
-        edge_impl = spec.edge_impl,
-        spsc_ring_cap = spec.spsc_ring_cap,
-        st = source_threads_line,
-        cm = compile_mode_line,
-        nodes = nodes_block,
-        e = edges_block,
-        fus = fusible_block,
-        mor = morphs_block,
-        ctl = controller_block,
-        d = dispatchers,
-        p = pipeline,
-    );
-    std::fs::write(path, combined)?;
-    Ok(())
-}
-
-/// Emit the first binary-envelope schema artifact.
-///
-/// This is intentionally descriptive rather than executable: it freezes the
-/// field order, WIT names, JSON names, and primitive tags the eventual binary
-/// row codec should use. Keeping it generated from `types:` means the next
-/// implementation step can consume this artifact or replace it with generated
-/// Rust without changing the user-facing YAML.
-fn write_binary_schema_artifact(output_dir: &Path, spec: &PipelineSpec) -> Result<()> {
-    let schema_path = output_dir.join("binary-schema.json");
-    let mut type_entries = serde_json::Map::new();
-
-    for (type_name, typedef) in &spec.types {
-        let fields: Vec<serde_json::Value> = typedef
-            .fields
+    let runtime_cfg = RuntimeConfig {
+        pipeline,
+        dispatchers,
+        edges: spec
+            .edges
             .iter()
-            .enumerate()
-            .map(|(idx, (field_name, field_type))| {
-                let optional = field_type.ends_with('?');
-                let base = field_type.strip_suffix('?').unwrap_or(field_type);
-                serde_json::json!({
-                    "id": idx,
-                    "json_name": field_name,
-                    "wit_name": to_wit_ident(field_name),
-                    "type": base,
-                    "optional": optional,
-                })
+            .map(|(from, to)| EdgeSpec {
+                from: from.clone(),
+                to: to.clone(),
             })
-            .collect();
-        type_entries.insert(type_name.clone(), serde_json::json!({ "fields": fields }));
-    }
+            .collect(),
+        ingress: Some(spec.ingress.clone()),
+        collector: Some(spec.collector.clone()),
+        this_host: spec.this_host.clone(),
+        resource_sample_interval_ms: spec.resource_sample_interval_ms,
+        init_budget_ms: spec.init_budget_ms,
+        event_budget_ms: spec.event_budget_ms,
+        epoch_tick_ms: spec.epoch_tick_ms,
+        compile_mode: compile_mode.unwrap_or("startup").to_string(),
+        event_format: spec.event_format.clone(),
+        source_format: spec.source_format.clone(),
+        ingress_mode: spec.ingress_mode.clone(),
+        source_threads: spec.source_threads,
+        edge_impl: spec.edge_impl.clone(),
+        edge_cap: spec.edge_cap,
+        spsc_ring_cap: spec.spsc_ring_cap,
+        fusible: spec
+            .fusible
+            .iter()
+            .map(|(a, b)| vec![a.clone(), b.clone()])
+            .collect(),
+        fused_components,
+        morphs,
+        controller: spec.controller.clone(),
+        intents: spec.intents.clone(),
+        dataset_source: spec.dataset_source.clone(),
+    };
 
-    let schema = serde_json::json!({
-        "format": "epico-binary-envelope",
-        "version": 1,
-        "status": "schema-artifact-only",
-        "notes": [
-            "JSON is still the only fully implemented event codec.",
-            "This artifact records generated field ids/order for the binary row codec."
-        ],
-        "types": type_entries,
-        "stages": spec.stages.iter().map(|s| serde_json::json!({
-            "name": s.name,
-            "in": s.input_type,
-            "out": s.output_type,
-        })).collect::<Vec<_>>(),
-    });
-
-    std::fs::write(schema_path, serde_json::to_vec_pretty(&schema)?)?;
+    let header = format!(
+        "# GENERATED by epico-cli from pipeline.yaml. Do not edit directly.\n\
+         # Source package: {}\n\n",
+        spec.package
+    );
+    let body = serde_yaml::to_string(&runtime_cfg).context("serializing runtime.yaml")?;
+    std::fs::write(path, format!("{header}{body}"))?;
     Ok(())
 }
 

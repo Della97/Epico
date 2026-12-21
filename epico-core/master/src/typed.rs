@@ -78,22 +78,30 @@ pub enum WireValue {
     Absent,
 }
 
+/// Result type used by generated event readers without requiring generated
+/// agents to name the runtime's internal error dependency directly.
+pub type EventResult<T> = anyhow::Result<T>;
+
+pub fn missing_required_field(name: &str) -> anyhow::Error {
+    anyhow::anyhow!("required field {name:?} is missing or invalid")
+}
+
 /// Read access to a decoded input event, independent of wire format.
 /// Implemented by `EventEnvelope`; field names are JSON/snake_case.
 pub trait EventView {
-    fn str_field(&self, json_name: &str) -> Option<String>;
-    fn f64_field(&self, json_name: &str) -> Option<f64>;
-    fn f32_field(&self, json_name: &str) -> Option<f32>;
-    fn u64_field(&self, json_name: &str) -> Option<u64>;
-    fn u32_field(&self, json_name: &str) -> Option<u32>;
-    fn s64_field(&self, json_name: &str) -> Option<i64>;
-    fn s32_field(&self, json_name: &str) -> Option<i32>;
-    fn bool_field(&self, json_name: &str) -> Option<bool>;
+    fn str_field(&self, json_name: &str) -> EventResult<Option<String>>;
+    fn f64_field(&self, json_name: &str) -> EventResult<Option<f64>>;
+    fn f32_field(&self, json_name: &str) -> EventResult<Option<f32>>;
+    fn u64_field(&self, json_name: &str) -> EventResult<Option<u64>>;
+    fn u32_field(&self, json_name: &str) -> EventResult<Option<u32>>;
+    fn s64_field(&self, json_name: &str) -> EventResult<Option<i64>>;
+    fn s32_field(&self, json_name: &str) -> EventResult<Option<i32>>;
+    fn bool_field(&self, json_name: &str) -> EventResult<Option<bool>>;
 }
 
 /// Build the typed input struct from the decoded envelope. Generated.
 pub trait FromEvent: Sized {
-    fn from_event(view: &dyn EventView) -> Self;
+    fn from_event(view: &dyn EventView) -> EventResult<Self>;
 }
 
 /// Flatten the typed output struct to wire fields. Generated.
@@ -112,18 +120,25 @@ pub trait TypedDispatch: Send + Sync {
     ) -> Result<Box<dyn PreparedDispatch>>;
 }
 
+/// Per-call timing returned by [`PreparedDispatch::call`]: monotonic
+/// nanoseconds for `wasm_ns` (avoiding sub-µs truncation) and `serde_ns`
+/// (covering `In::from_event` + `out.to_fields` + `encode_typed`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TypedCallTiming {
+    pub wasm_ns: u64,
+    pub serde_ns: u64,
+}
+
 /// Per-worker prepared fast path: holds the `TypedFunc` for this worker's
 /// instance and performs decode → call → encode for one event.
 pub trait PreparedDispatch: Send {
-    /// Returns the encoded output bytes; writes the wasm-call (enter, exit)
-    /// wall timestamps into `enter_exit` for telemetry.
     fn call(
         &mut self,
         store: &mut Store<HostState>,
         env: &EventEnvelope,
-        hop_label: &str,
+        hop_labels: &[String],
         out_format: EnvelopeFormat,
-        enter_exit: &mut (f64, f64),
+        timing: &mut TypedCallTiming,
     ) -> Result<Bytes>;
 }
 
@@ -176,40 +191,66 @@ where
         &mut self,
         store: &mut Store<HostState>,
         env: &EventEnvelope,
-        hop_label: &str,
+        hop_labels: &[String],
         out_format: EnvelopeFormat,
-        enter_exit: &mut (f64, f64),
+        timing: &mut TypedCallTiming,
     ) -> Result<Bytes> {
-        let ev = In::from_event(env as &dyn EventView);
-        let (ts_wall, ts, seq) = env.bench_scalars();
+        let t_dec = std::time::Instant::now();
+        let ev = In::from_event(env as &dyn EventView)?;
+        let (ts_wall, ts, seq) = env.bench_scalars()?;
+        let dec_ns = t_dec.elapsed().as_nanos() as u64;
         let bench = BenchCtx {
             bench_ts_wall: ts_wall,
             bench_ts: ts,
             bench_seq: seq,
-            // Same contract as the dynamic path: the guest receives an empty
-            // hop list and must forward bench-ctx untouched; the host appends
-            // the real hop after the call from its own timestamps.
             bench_hops: Vec::new(),
         };
 
-        store.set_epoch_deadline(crate::host::MAX_CALL_EPOCH_TICKS);
-        let enter = now_secs_f64();
+        store.set_epoch_deadline(crate::host::max_call_epoch_ticks());
+        store.data_mut().fuse_marks.clear();
+        let enter = epico_logger::wall_now();
+        let t_wasm = std::time::Instant::now();
         let ((out, _bench),) = self.typed.call(&mut *store, (ev, bench))?;
         self.typed.post_return(&mut *store)?;
-        let exit = now_secs_f64();
-        *enter_exit = (enter, exit);
+        let wasm_ns = t_wasm.elapsed().as_nanos() as u64;
+        let exit = epico_logger::wall_now();
 
+        let t_enc = std::time::Instant::now();
         let mut fields: Vec<(&'static str, WireValue)> = Vec::with_capacity(8);
         out.to_fields(&mut fields);
-        env.encode_typed(&fields, hop_label, enter, exit, out_format)
+        let marks = &store.data().fuse_marks;
+        let bytes = if let [label] = hop_labels {
+            if !marks.is_empty() {
+                anyhow::bail!(
+                    "component reported {} half boundaries for 1 logical stage",
+                    marks.len()
+                );
+            }
+            env.encode_typed(&fields, &[(label.as_str(), enter, exit)], out_format)?
+        } else {
+            if marks.len() + 1 != hop_labels.len() {
+                anyhow::bail!(
+                    "component reported {} half boundaries for {} logical stages",
+                    marks.len(),
+                    hop_labels.len()
+                );
+            }
+            let mut hops = Vec::with_capacity(hop_labels.len());
+            let mut start = enter;
+            for (label, &mark) in hop_labels.iter().zip(marks.iter()) {
+                hops.push((label.as_str(), start, mark));
+                start = mark;
+            }
+            hops.push((hop_labels[hop_labels.len() - 1].as_str(), start, exit));
+            env.encode_typed(&fields, &hops, out_format)?
+        };
+        let enc_ns = t_enc.elapsed().as_nanos() as u64;
+        *timing = TypedCallTiming {
+            wasm_ns,
+            serde_ns: dec_ns.saturating_add(enc_ns),
+        };
+        Ok(bytes)
     }
-}
-
-fn now_secs_f64() -> f64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs_f64()
 }
 
 // ── Registry ──────────────────────────────────────────────────────────────────
@@ -228,4 +269,13 @@ pub(crate) fn lookup(stage: &str) -> Option<Arc<dyn TypedDispatch>> {
         return None;
     }
     TYPED_REGISTRY.get().and_then(|m| m.get(stage).cloned())
+}
+
+/// Absence means this stage intentionally uses the dynamic ABI. Once codegen
+/// registered a typed ABI, however, preparation is part of the launch
+/// contract: an error is not permission to silently select a different path.
+pub(crate) fn require_registered_prepare<T, E>(
+    prepared: Option<Result<T, E>>,
+) -> Result<Option<T>, E> {
+    prepared.transpose()
 }

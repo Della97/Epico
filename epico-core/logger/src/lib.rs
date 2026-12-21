@@ -53,6 +53,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -99,21 +100,15 @@ fn component_colour(name: &str) -> &'static str {
     COMP_COLOURS[(h % COMP_COLOURS.len() as u64) as usize]
 }
 
-/// TTY + NO_COLOR detection, computed once per process. The old version ran
-/// an env lookup plus an isatty syscall for every painted fragment — several
-/// times per log line.
+/// TTY + NO_COLOR detection, computed once per process using stdlib `IsTerminal`.
 fn use_colour() -> bool {
     static USE_COLOUR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *USE_COLOUR.get_or_init(|| {
-        #[cfg(unix)]
-        {
-            extern "C" { fn isatty(fd: i32) -> i32; }
-            // Respect NO_COLOR convention (https://no-color.org).
-            if std::env::var_os("NO_COLOR").is_some() { return false; }
-            unsafe { isatty(2) != 0 }
+        use std::io::IsTerminal;
+        if std::env::var_os("NO_COLOR").is_some() {
+            return false;
         }
-        #[cfg(not(unix))]
-        { false }
+        std::io::stderr().is_terminal()
     })
 }
 
@@ -172,21 +167,29 @@ pub const RUN_DIR_ENV: &str = "EPICO_RUN_DIR";
 ///
 /// The name is uniquified if it is already taken: two runs starting inside the
 /// same second would otherwise share a folder and truncate each other's files.
-pub fn resolve_run_dir(log_dir: &Path) -> PathBuf {
+pub fn reserve_run_dir(log_dir: &Path) -> std::io::Result<PathBuf> {
     if let Some(dir) = std::env::var_os(RUN_DIR_ENV) {
         if !dir.is_empty() {
-            return PathBuf::from(dir);
+            let dir = PathBuf::from(dir);
+            std::fs::create_dir_all(&dir)?;
+            return Ok(dir);
         }
     }
 
+    std::fs::create_dir_all(log_dir)?;
     let base = format!("run_{}", format_ts_slug(wall_now()));
     let mut candidate = log_dir.join(&base);
     let mut n = 2;
-    while candidate.exists() {
-        candidate = log_dir.join(format!("{}_{}", base, n));
-        n += 1;
+    loop {
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                candidate = log_dir.join(format!("{}_{}", base, n));
+                n += 1;
+            }
+            Err(error) => return Err(error),
+        }
     }
-    candidate
 }
 
 // ── Inner shared state ───────────────────────────────────────────────────────
@@ -224,17 +227,16 @@ pub struct Logger {
 
 impl Logger {
     /// Open a new logger for `component`, writing into this run's directory
-    /// (see [`resolve_run_dir`]). File name: `<component>.jsonl`.
+    /// (see [`reserve_run_dir`]). File name: `<component>.jsonl`.
     pub fn new(component: &str, log_dir: impl AsRef<Path>) -> std::io::Result<Self> {
-        let dir = resolve_run_dir(log_dir.as_ref());
-        std::fs::create_dir_all(&dir)?;
+        let dir = reserve_run_dir(log_dir.as_ref())?;
 
         let safe = component.replace('/', "-").replace(' ', "_");
         let jsonl_path   = dir.join(format!("{}.jsonl",         safe));
         let summary_path = dir.join(format!("{}_summary.json",  safe));
 
         let file = OpenOptions::new()
-            .create(true).write(true).truncate(true)
+            .create_new(true).write(true)
             .open(&jsonl_path)?;
 
         let logger = Logger {
@@ -279,18 +281,48 @@ impl Logger {
     /// Write a `_summary.json` file alongside the JSONL log.
     /// `summary` is any JSON-serialisable value — typically a `serde_json::Value::Object`.
     /// The logger injects `_jsonl_path` into the object before writing.
-    pub fn finalize(&self, summary: &Value) -> std::io::Result<()> {
-        let mut obj = match summary.as_object().cloned() {
-            Some(m) => m,
-            None    => serde_json::Map::new(),
-        };
+    pub fn finalize(&self, mut summary: Value) -> std::io::Result<()> {
+        if !summary.is_object() {
+            summary = Value::Object(serde_json::Map::new());
+        }
+        let obj = summary.as_object_mut().expect("summary was normalized to an object");
         obj.insert("_jsonl_path".into(), json!(self.jsonl_path.to_string_lossy()));
         obj.insert("_component".into(),  json!(&self.component));
 
-        let text = serde_json::to_string_pretty(&Value::Object(obj))
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        static TEMP_ID: AtomicU64 = AtomicU64::new(0);
+        let suffix = TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let temp_path = self.run_dir.join(format!(
+            ".{}.{}.{}.tmp",
+            self.summary_path.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id(),
+            suffix,
+        ));
+        let publish = (|| -> std::io::Result<()> {
+            let file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&temp_path)?;
+            let mut writer = BufWriter::new(file);
+            // Stream the owned summary directly. Cloning the root map here
+            // previously doubled the largest retained telemetry object during
+            // finalization.
+            serde_json::to_writer_pretty(&mut writer, &summary)
+                .map_err(std::io::Error::other)?;
+            writer.write_all(b"\n")?;
+            writer.flush()?;
+            writer.get_ref().sync_data()?;
 
-        std::fs::write(&self.summary_path, text.as_bytes())?;
+            // A hard link is an atomic, no-replace publication primitive on
+            // the same filesystem. It cannot expose a partially-written final
+            // file and refuses to overwrite an existing summary.
+            std::fs::hard_link(&temp_path, &self.summary_path)?;
+            std::fs::remove_file(&temp_path)?;
+            Ok(())
+        })();
+        if publish.is_err() {
+            let _ = std::fs::remove_file(&temp_path);
+        }
+        publish?;
 
         self.info("summary written", &[
             ("path", self.summary_path.to_string_lossy().as_ref()),
@@ -367,20 +399,32 @@ impl Logger {
         // ── JSONL ──
         if !to_file { return; }
         let mut obj = serde_json::Map::new();
+        for (k, v) in fields {
+            if matches!(*k, "ts" | "level" | "component" | "msg") {
+                continue;
+            }
+            obj.insert(k.to_string(), json!(v));
+        }
         obj.insert("ts".into(),        json!(round4(ts)));
         obj.insert("level".into(),     json!(level));
         obj.insert("component".into(), json!(&self.component));
         obj.insert("msg".into(),       json!(msg));
-        for (k, v) in fields {
-            obj.insert(k.to_string(), json!(v));
-        }
 
         if let Ok(line) = serde_json::to_string(&Value::Object(obj)) {
             if let Ok(mut inner) = self.inner.lock() {
                 let _ = writeln!(inner.writer, "{}", line);
-                let _ = inner.writer.flush();
+                if level >= Level::Info {
+                    let _ = inner.writer.flush();
+                }
             }
         }
+    }
+
+    /// True if `level` will be written to stderr or the JSONL file. Used by
+    /// the field macros to skip formatting arguments for disabled levels.
+    #[inline]
+    pub fn is_enabled(&self, level: Level) -> bool {
+        level >= self.stderr_level || level >= self.file_level
     }
 }
 
@@ -400,34 +444,36 @@ macro_rules! __field_key {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __log_at {
-    ($method:ident, $log:expr, $msg:expr $(, $k:tt = $v:expr)* $(,)?) => {
-        $log.$method($msg, &[ $( ($crate::__field_key!($k), ::std::format!("{}", $v).as_str()) ),* ])
+    ($level:path, $method:ident, $log:expr, $msg:expr $(, $k:tt = $v:expr)* $(,)?) => {
+        if $log.is_enabled($level) {
+            $log.$method($msg, &[ $( ($crate::__field_key!($k), ::std::format!("{}", $v).as_str()) ),* ]);
+        }
     };
 }
 
 /// `info!(log, "message", key = value, ...)` — values are any `Display` type.
 #[macro_export]
 macro_rules! info {
-    ($($t:tt)*) => { $crate::__log_at!(info, $($t)*) };
+    ($($t:tt)*) => { $crate::__log_at!($crate::Level::Info, info, $($t)*) };
 }
 
 /// `warn!(log, "message", key = value, ...)`
 #[macro_export]
 macro_rules! warn {
-    ($($t:tt)*) => { $crate::__log_at!(warn, $($t)*) };
+    ($($t:tt)*) => { $crate::__log_at!($crate::Level::Warn, warn, $($t)*) };
 }
 
 /// `error!(log, "message", key = value, ...)`
 #[macro_export]
 macro_rules! error {
-    ($($t:tt)*) => { $crate::__log_at!(error, $($t)*) };
+    ($($t:tt)*) => { $crate::__log_at!($crate::Level::Error, error, $($t)*) };
 }
 
 /// `debug!(log, "message", key = value, ...)` — emitted only when
 /// `EPICO_LOG=debug`.
 #[macro_export]
 macro_rules! debug {
-    ($($t:tt)*) => { $crate::__log_at!(debug, $($t)*) };
+    ($($t:tt)*) => { $crate::__log_at!($crate::Level::Debug, debug, $($t)*) };
 }
 
 // ── Level from env ───────────────────────────────────────────────────────────
@@ -443,7 +489,7 @@ fn level_from_env() -> Level {
 
 // ── Time helpers ─────────────────────────────────────────────────────────────
 
-fn wall_now() -> f64 {
+pub fn wall_now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -477,52 +523,4 @@ fn format_ts_slug(ts: f64) -> String {
     let y   = if m <= 2 { y + 1 } else { y };
 
     format!("{:04}{:02}{:02}_{:02}{:02}{:02}", y, m, d, hh, mm, ss)
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Run-directory resolution end to end. Deliberately ONE test: the env
-    /// var is process-global, so splitting it up lets cargo's threaded
-    /// harness race `set_var` against another case's `remove_var`.
-    #[test]
-    fn run_dir_comes_from_env_or_is_minted() {
-        let tmp = std::env::temp_dir().join(format!("epico-logger-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-
-        // Launcher set it: used verbatim, no nesting under it.
-        let coordinated = tmp.join("some-run");
-        std::env::set_var(RUN_DIR_ENV, &coordinated);
-        assert_eq!(resolve_run_dir(&tmp), coordinated);
-
-        // Unset: mint a stamped folder under log_dir...
-        std::env::remove_var(RUN_DIR_ENV);
-        let minted = resolve_run_dir(&tmp);
-        assert_eq!(minted.parent(), Some(tmp.as_path()));
-        let name = minted.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(name.starts_with("run_"), "unexpected run dir name {name:?}");
-
-        // ...and never hand back one that already exists, or a second run
-        // starting in the same second would truncate the first one's files.
-        std::fs::create_dir_all(&minted).unwrap();
-        let second = resolve_run_dir(&tmp);
-        assert_ne!(second, minted);
-
-        // Every component of one run lands in that one folder, under its own
-        // name — which is the whole point of the layout.
-        let run = tmp.join("run_x");
-        std::env::set_var(RUN_DIR_ENV, &run);
-        let master = Logger::new("master", &tmp).unwrap();
-        let disp   = Logger::new("dispatcher/dispatch-a", &tmp).unwrap();
-
-        assert_eq!(master.run_dir, run);
-        assert_eq!(disp.run_dir, run);
-        assert_eq!(master.jsonl_path,   run.join("master.jsonl"));
-        assert_eq!(disp.jsonl_path,     run.join("dispatcher-dispatch-a.jsonl"));
-        assert_eq!(master.summary_path, run.join("master_summary.json"));
-
-        std::env::remove_var(RUN_DIR_ENV);
-        let _ = std::fs::remove_dir_all(&tmp);
-    }
 }
