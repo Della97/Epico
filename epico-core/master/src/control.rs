@@ -380,16 +380,96 @@ impl Server {
 
         let signals = self.dep.stage_signals();
         let fusions = self.dep.live_fusions();
-        let mut names: Vec<&String> = signals.keys().collect();
-        names.sort();
+
+        // Order stages topologically along `edges` (source -> sink) so
+        // downstream backpressure is immediately visible; append any remaining
+        // live stages alphabetically.
+        let mut names: Vec<String> = Vec::new();
+        let mut remaining: Vec<String> = signals.keys().cloned().collect();
+        remaining.sort();
+        let physical_name = |logical: &str| -> Option<String> {
+            if signals.contains_key(logical) {
+                return Some(logical.to_owned());
+            }
+            fusions
+                .iter()
+                .find(|(_, h)| h.iter().any(|x| x == logical))
+                .map(|(n, _)| n.clone())
+        };
+        let mut logical_names: Vec<&str> = Vec::new();
+        for e in &self.dep.config.edges {
+            for s in [e.from.as_str(), e.to.as_str()] {
+                if !logical_names.contains(&s) {
+                    logical_names.push(s);
+                }
+            }
+        }
+        let mut indeg: Vec<usize> = logical_names
+            .iter()
+            .map(|n| self.dep.config.edges.iter().filter(|e| e.to == *n).count())
+            .collect();
+        let mut stack: Vec<usize> = (0..logical_names.len())
+            .filter(|&i| indeg[i] == 0)
+            .rev()
+            .collect();
+        while let Some(i) = stack.pop() {
+            if let Some(p) = physical_name(logical_names[i]) {
+                if !names.contains(&p) {
+                    names.push(p);
+                }
+            }
+            let mut ready = Vec::new();
+            for e in &self.dep.config.edges {
+                if e.from == logical_names[i] {
+                    if let Some(j) = logical_names.iter().position(|n| *n == e.to) {
+                        indeg[j] -= 1;
+                        if indeg[j] == 0 {
+                            ready.push(j);
+                        }
+                    }
+                }
+            }
+            stack.extend(ready.into_iter().rev());
+        }
+        for n in remaining {
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+
+        let r2 = |x: f64| (x * 100.0).round() / 100.0;
+        let stage_caps: HashMap<String, Option<f64>> = names
+            .iter()
+            .map(|name| {
+                let sig = &signals[name];
+                let cap = work_us(&stats, name, window).and_then(|w| capacity_eps(sig.max, w));
+                (name.clone(), cap)
+            })
+            .collect();
+        let bottleneck_info: Option<(String, f64)> = stage_caps
+            .iter()
+            .filter_map(|(name, cap)| cap.map(|c| (name.clone(), c)))
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        let bottleneck_name = bottleneck_info.as_ref().map(|(n, _)| n.as_str());
+
         let stages: Vec<Value> = names
-            .into_iter()
+            .iter()
             .map(|name| {
                 let sig = &signals[name];
                 let fused_from = fusions
                     .iter()
                     .find(|(n, _)| n == name)
                     .map(|(_, h)| h.clone());
+                let w_us = work_us(&stats, name, window);
+                let send_us = stats.stage_mean_us(name, window, |b: &StageBucket| b.output_blocked_ns);
+                let rate = stats.stage_rate(name, window);
+                let cap = stage_caps.get(name).copied().flatten();
+                let util = cap.filter(|c| *c > 0.0).map(|c| r2(rate / c));
+                let backpressured = match (send_us, w_us) {
+                    (Some(s), Some(w)) => s > w && s > 1.0,
+                    _ => false,
+                };
+                let is_bottleneck = bottleneck_name == Some(name.as_str());
                 json!({
                     "name": name,
                     "fused_from": fused_from,
@@ -397,14 +477,18 @@ impl Server {
                     "max": sig.max,
                     "queue_depth": sig.queue_depth,
                     "queue_up": sig.queue_up,
-                    "rate_eps": r1(stats.stage_rate(name, window)),
+                    "rate_eps": r1(rate),
+                    "capacity_eps": cap.map(|c| c.round()),
+                    "util": util,
+                    "backpressured": backpressured,
+                    "is_bottleneck": is_bottleneck,
                     "wasm_p50_us": r1(stats.stage_wasm_p(name, 0.5, window)),
                     "wasm_p99_us": r1(stats.stage_wasm_p(name, 0.99, window)),
                     "overhead_p50_us": r1(stats.stage_overhead_p(name, 0.5, window)),
                     "overhead_p99_us": r1(stats.stage_overhead_p(name, 0.99, window)),
-                    "work_us": work_us(&stats, name, window).map(r1),
+                    "work_us": w_us.map(r1),
                     "serde_us": stats.stage_mean_us(name, window, |b: &StageBucket| b.serde_ns).map(r1),
-                    "send_us": stats.stage_mean_us(name, window, |b: &StageBucket| b.output_blocked_ns).map(r1),
+                    "send_us": send_us.map(r1),
                     "input_wait_us": stats.stage_mean_us(name, window, |b: &StageBucket| b.input_wait_ns).map(r1),
                 })
             })
@@ -488,7 +572,31 @@ impl Server {
                     "unavailable"
                 };
                 let capacity = match state {
-                    "unfused" => pair_capacity(&stats, &signals, &a, &b, window),
+                    "unfused" => pair_capacity(&stats, &signals, &a, &b, window).map(|mut cap| {
+                        let contains_bn = bottleneck_name == Some(a.as_str())
+                            || bottleneck_name == Some(b.as_str());
+                        let pipeline_gain = bottleneck_info.as_ref().and_then(|(_, bn_cap)| {
+                            if *bn_cap <= 0.0 {
+                                return None;
+                            }
+                            if !contains_bn {
+                                return Some(1.0);
+                            }
+                            let fused_eps = cap.get("fused_eps").and_then(Value::as_f64)?;
+                            let other_min = stage_caps
+                                .iter()
+                                .filter(|(n, _)| *n != &a && *n != &b)
+                                .filter_map(|(_, c)| *c)
+                                .fold(f64::INFINITY, f64::min);
+                            let new_bn = fused_eps.min(other_min);
+                            Some(r2(new_bn / *bn_cap))
+                        });
+                        if let Some(obj) = cap.as_object_mut() {
+                            obj.insert("contains_bottleneck".to_owned(), json!(contains_bn));
+                            obj.insert("pipeline_gain".to_owned(), json!(pipeline_gain));
+                        }
+                        cap
+                    }),
                     "fused" => {
                         let measured = signals.get(&name).and_then(|sig| {
                             work_us(&stats, &name, window).map(|w| {
@@ -527,6 +635,16 @@ impl Server {
                 .find(|e| e.status == "committed" && !e.action.starts_with("set-scaling"))
                 .map(|e| e.t_s)
         });
+        let bottleneck = bottleneck_info.as_ref().map(|(name, cap)| {
+            let sig = &signals[name];
+            let rate = stats.stage_rate(name, window);
+            json!({
+                "stage": name,
+                "capacity_eps": cap.round(),
+                "util": if *cap > 0.0 { Some(r2(rate / *cap)) } else { None },
+                "at_max": sig.live >= sig.max,
+            })
+        });
         json!({
             "generation": self.dep.current_generation(),
             "t_s": round3(now_s),
@@ -535,6 +653,7 @@ impl Server {
             "morph_in_flight": self.dep.morph_in_flight().load(Ordering::SeqCst),
             "since_last_morph_s": last_morph_t_s.map(|t| round3(now_s - t)),
             "topology_owner": self.topo.owner,
+            "bottleneck": bottleneck,
             "pool": {
                 "total": self.topo.total_pool,
                 "live": live_instances,

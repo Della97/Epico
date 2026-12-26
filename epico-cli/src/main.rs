@@ -124,6 +124,12 @@ enum Commands {
         #[command(subcommand)]
         cmd: Option<ctl::CtlCmd>,
     },
+    /// Run the detached optimizer (`epico-optimizer/optimizer.py`) against a live pipeline.
+    Optimizer {
+        /// Arguments forwarded directly to `epico-optimizer/optimizer.py`.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -147,6 +153,32 @@ fn main() -> Result<()> {
             cmd_bootstrap(project_root.as_deref(), !no_cold_start_opt)
         }
         Commands::Ctl { run_dir, cmd } => std::process::exit(ctl::run(run_dir, cmd)),
+        Commands::Optimizer { args } => std::process::exit(cmd_optimizer(&args)),
+    }
+}
+
+fn cmd_optimizer(args: &[String]) -> i32 {
+    let candidates = [
+        PathBuf::from("epico-optimizer/optimizer.py"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .map(|p| p.join("epico-optimizer/optimizer.py"))
+            .unwrap_or_else(|| PathBuf::from("epico-optimizer/optimizer.py")),
+    ];
+    let Some(script) = candidates.into_iter().find(|p| p.is_file()) else {
+        eprintln!("epico optimizer: could not find epico-optimizer/optimizer.py");
+        return 1;
+    };
+    match std::process::Command::new("python3")
+        .arg(script)
+        .args(args)
+        .status()
+    {
+        Ok(status) => status.code().unwrap_or(1),
+        Err(err) => {
+            eprintln!("epico optimizer: failed to launch python3: {err}");
+            1
+        }
     }
 }
 
