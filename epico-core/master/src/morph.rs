@@ -293,6 +293,9 @@ pub(crate) struct Deployer {
     /// Live regulator parameters, keyed by physical stage name. Read by each
     /// autoscaler every tick; written by `set-scaling`.
     pub scaling:      Arc<crate::scaling::ScalingTable>,
+    /// Shared live replica budget (`intents.budget.max_instances`), enforced
+    /// across all autoscalers.
+    pub budget:       Arc<crate::scaling::ReplicaBudget>,
     stages:           Mutex<HashMap<String, StageRuntime>>,
     /// True while a transition is in flight. Read by the supervisor loop, which
     /// must not mistake a transient empty/quiescing stage set for a crash, and
@@ -322,10 +325,16 @@ impl Deployer {
         physical_transfers: Arc<crate::telemetry::physical::PhysicalTransferRegistry>,
         transition_timeout: Duration,
     ) -> Self {
+        let budget_limit = config
+            .intents
+            .as_ref()
+            .and_then(|i| i.budget.as_ref())
+            .and_then(|b| b.max_instances);
         Deployer {
             engine, engine_settings, telemetry, test_start, compile_mode, event_format, fuse_impl,
             log, config, templates, timings, physical_transfers,
             scaling: Arc::new(crate::scaling::ScalingTable::default()),
+            budget: Arc::new(crate::scaling::ReplicaBudget::new(budget_limit)),
             stages: Mutex::new(HashMap::new()),
             morph_in_flight: Arc::new(AtomicBool::new(false)),
             topology_generation: Arc::new(AtomicU64::new(0)),
@@ -665,6 +674,7 @@ impl Deployer {
         let scaling_c = self
             .scaling
             .set(&dep.stage, on_mesh.then_some(dep.stage.slo.max_replicas));
+        let budget_c = self.budget.clone();
         let physical_c = self.physical_transfers.clone();
         let generation = dep.generation;
 
@@ -679,7 +689,7 @@ impl Deployer {
                 stage_c, ctrl_port, cw, in_edge, out_edges, output_targets, physical_c,
                 generation, engine_c, engine_settings_c, stage_log, tel_c,
                 test_start, compile_c, format_c, prepared_c, barrier_c, stop_c, initial_replicas, live_c,
-                ready_c, timing_c, qd_c, scaling_c,
+                ready_c, timing_c, qd_c, scaling_c, budget_c,
             );
         });
 

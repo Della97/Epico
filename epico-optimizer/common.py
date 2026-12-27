@@ -2,16 +2,111 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
+
+JUDGMENT_KEYS = ("is_sustained_shift", "thrash_risk", "policy_aligned")
+
+POLICIES: dict[str, str] = {
+    "throughput": (
+        "throughput: Maximize end-to-end throughput. Fuse or split when a bottleneck shift "
+        "looks real (even after ~4-5s), accepting brief stop-the-world pauses if net throughput rises."
+    ),
+    "slo_safe": (
+        "slo_safe: Protect p99 latency (<100 ms). Avoid stop-the-world morphs on short bursts, "
+        "oscillations, or when a morph happened in the last 15s. Only morph on clearly sustained "
+        "shifts with strong pipeline_gain."
+    ),
+    "budget_strict": (
+        "budget_strict: Stay strictly within the instance/core budget and avoid wasted morphs. "
+        "Prefer holding during borderline gain (~1.05x) or noisy transitions; morph only when "
+        "saturated near capacity and the shift is clearly sustained."
+    ),
+}
+
+
+def resolve_policy(policy: str | None) -> str | None:
+    if not policy:
+        return None
+    return POLICIES.get(policy, policy)
+
+
+def strip_precomputed(topo: dict[str, Any]) -> dict[str, Any]:
+    """Return a deep copy of `topo` with precomputed bottleneck and gain fields removed."""
+    cleaned = copy.deepcopy(topo)
+    cleaned.pop("bottleneck", None)
+    for stage in cleaned.get("stages") or []:
+        if isinstance(stage, dict):
+            stage.pop("is_bottleneck", None)
+    for pair in cleaned.get("fusible") or []:
+        if isinstance(pair, dict):
+            pair.pop("capacity", None)
+    return cleaned
+
+
+def compact_history_entry(topo: dict[str, Any], raw: bool = False) -> dict[str, Any]:
+    """Extract a compact summary of a topology snapshot for rolling history."""
+    pool = topo.get("pool") or {}
+    fusible_states: dict[str, str] = {}
+    for p in topo.get("fusible") or []:
+        key = f"{p.get('a')}->{p.get('b')}"
+        fusible_states[key] = str(p.get("state") or "unknown")
+    entry: dict[str, Any] = {
+        "t_s": round(float(topo.get("t_s") or 0.0), 1),
+        "gen": topo.get("generation"),
+        "pool_live": pool.get("live"),
+        "fusible": fusible_states,
+        "since_last_morph_s": topo.get("since_last_morph_s"),
+    }
+    if raw:
+        entry["stages"] = {
+            s.get("name", ""): {
+                "u": s.get("util"),
+                "q": s.get("queue_depth"),
+                "r": f"{s.get('replicas')}/{s.get('max')}",
+            }
+            for s in topo.get("stages") or []
+            if isinstance(s, dict)
+        }
+        return entry
+
+    bn = topo.get("bottleneck") or {}
+    best_gain = 1.0
+    for p in topo.get("fusible") or []:
+        cap = p.get("capacity") or {}
+        if cap.get("contains_bottleneck") and cap.get("pipeline_gain") is not None:
+            best_gain = max(best_gain, float(cap["pipeline_gain"]))
+    entry["bn"] = bn.get("stage")
+    entry["bn_util"] = bn.get("util")
+    entry["bn_at_max"] = bn.get("at_max")
+    entry["best_gain"] = round(best_gain, 2)
+    return entry
+
+
+def build_state_payload(
+    topo: dict[str, Any],
+    context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return raw topo if no context is attached, otherwise wrap with policy/history."""
+    if not context:
+        return topo
+    payload: dict[str, Any] = {"current": topo}
+    if context.get("policy"):
+        payload["policy"] = context["policy"]
+    if context.get("history") is not None:
+        payload["history"] = context["history"]
+    if context.get("recent_morphs") is not None:
+        payload["recent_morphs"] = context["recent_morphs"]
+    return payload
 
 
 @dataclass
@@ -27,6 +122,7 @@ class EntityResult:
     model: str
     latency_ms: float
     suggestions: list[Suggestion]
+    judgments: dict[str, float] = field(default_factory=dict)
 
 
 def load_prompt_sections(filename: str) -> dict[str, str]:
@@ -61,6 +157,9 @@ def read_gateway_key_file() -> str:
 def build_questions(
     topo: dict[str, Any],
     prompt_file: str,
+    policy: str | None = None,
+    has_history: bool = False,
+    raw: bool = False,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Build parallel System One / Decisions questions from a prompt markdown file."""
     p = load_prompt_sections(prompt_file)
@@ -80,7 +179,7 @@ def build_questions(
             fused_name = pair.get("fused_name", f"{a}_{b}")
             labels[f"fuse__{a}__{b}"] = f"fuse {a} -> {b}"
             cap = pair.get("capacity") or {}
-            pg = cap.get("pipeline_gain")
+            pg = None if raw else cap.get("pipeline_gain")
             pg_hint = f" (end-to-end pipeline_gain={pg}x)" if pg is not None else ""
             primary_criteria[key] = p["fuse_option"].format(
                 a=a, b=b, fused_name=fused_name, pg_hint=pg_hint
@@ -95,7 +194,7 @@ def build_questions(
             key = f"split:{a}->{b}"
             fused_name = pair.get("fused_name", f"{a}_{b}")
             labels[f"split__{a}__{b}"] = f"split {fused_name}"
-            bn = (topo.get("bottleneck") or {}).get("stage")
+            bn = None if raw else (topo.get("bottleneck") or {}).get("stage")
             unlocks = [
                 f"{q.get('a')} -> {q.get('b')}"
                 for q in (topo.get("fusible") or [])
@@ -132,7 +231,36 @@ def build_questions(
             "instructions": p["primary_action"],
             "criteria": primary_criteria,
         }
+
+    if has_history or policy:
+        if "is_sustained_shift" in p:
+            questions["is_sustained_shift"] = {
+                "type": "noul",
+                "instructions": p["is_sustained_shift"],
+            }
+        if "thrash_risk" in p:
+            questions["thrash_risk"] = {
+                "type": "noul",
+                "instructions": p["thrash_risk"],
+            }
+        if policy and "policy_aligned" in p:
+            questions["policy_aligned"] = {
+                "type": "noul",
+                "instructions": p["policy_aligned"].format(policy=policy),
+            }
     return questions, labels
+
+
+def extract_judgments(answers: dict[str, dict[str, Any]]) -> dict[str, float]:
+    """Pull probability scores for higher-level judgment questions (noul/predicate)."""
+    out: dict[str, float] = {}
+    for key in JUDGMENT_KEYS:
+        ans = answers.get(key)
+        if isinstance(ans, dict):
+            val = ans.get("noul", ans.get("probability"))
+            if val is not None:
+                out[key] = float(val)
+    return out
 
 
 def to_decisions_questions(questions: dict[str, Any]) -> list[dict[str, Any]]:
@@ -217,7 +345,7 @@ def parse_answers(
         seen_actions.add(action)
 
     for qname, ans in answers.items():
-        if qname == "primary_action":
+        if qname == "primary_action" or qname in JUDGMENT_KEYS:
             continue
         qtype = ans.get("type")
         if qtype in ("noul", "predicate"):

@@ -1,0 +1,93 @@
+# fuse-split-reverse conflict benchmark (145 s, Mac-sized: 10 replicas, base=2500 ev/s).
+# Both fusible pairs share `ash`, so switching requires `split` then `fuse`:
+#   - Low anomaly  (elm-bound)   -> fuse ash -> elm
+#   - High anomaly (maple-bound) -> split ash_elm, fuse maple -> ash
+#
+# Generated data: python3 examples/fuse-split-reverse/gen_conflict.py
+# Traps t1 (6s), t2 (12s oscillation across crossover), and t3 (5s) punish greedy thrashing.
+
+package: epico:reverse@1.0.0
+
+nodes:
+  - name: local
+    host: 127.0.0.1
+    force_tcp: false
+
+types:
+  reading:
+    sensor_id: string
+    value:     f64
+    anomaly:   bool
+
+source:
+  kind: dataset
+  placement: local
+  pace: trace
+  rate: 2500
+  duration: 145
+  drop_policy: drain_trace
+  key_field: sensor_id
+  trace_file: ./data_conflict/rates.csv
+  payload_file: ./data_conflict/payloads.csv
+
+stages:
+  - name: ingest
+    placement: local
+    in:  reading
+    out: reading
+    src: ../fuse-split/stages/ingest.rs
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+  - name: maple
+    placement: local
+    in:  reading
+    out: reading
+    src: ./stages/maple.rs
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+  - name: ash
+    placement: local
+    in:  reading
+    out: reading
+    src: ./stages/ash.rs
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+  - name: elm
+    placement: local
+    in:  reading
+    out: reading
+    src: ./stages/elm.rs
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+  - name: sink
+    placement: local
+    in:  reading
+    out: reading
+    src: ../fuse-split/stages/sink.rs
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 2, cooldown_down_s: 20 }
+
+edges:
+  - ingest -> maple
+  - maple -> ash
+  - ash -> elm
+  - elm -> sink
+
+fusible:
+  - maple -> ash
+  - ash -> elm
+
+intents:
+  latency: { p99_ms: 100 }
+  budget:  { max_instances: 10, max_cores: 10 }
+
+deploy:
+  host: localhost
+  this_host: local
+
+  source_format: binary
+  event_format:  binary
+
+  edge_impl: spsc
+  spsc_ring_cap: 512
+
+  resource_sample_interval_ms: 0

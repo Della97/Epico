@@ -9,6 +9,8 @@ from typing import Any
 from common import (
     EntityResult,
     build_questions,
+    build_state_payload,
+    extract_judgments,
     normalize_answers,
     parse_answers,
     post_json,
@@ -51,10 +53,20 @@ def resolve_config() -> tuple[str, str, str, str]:
     )
 
 
-def query(topo: dict[str, Any], threshold: float, timeout_s: float) -> EntityResult:
+def query(
+    topo: dict[str, Any],
+    threshold: float,
+    timeout_s: float,
+    context: dict[str, Any] | None = None,
+) -> EntityResult:
     provider, endpoint, api_key, model = resolve_config()
-    questions, labels = build_questions(topo, PROMPT_FILE)
-    text_input = json.dumps(topo, separators=(",", ":"))
+    policy = context.get("policy") if context else None
+    has_history = bool(context and context.get("history"))
+    raw = bool(context and context.get("raw"))
+    questions, labels = build_questions(
+        topo, PROMPT_FILE, policy=policy, has_history=has_history, raw=raw
+    )
+    text_input = json.dumps(build_state_payload(topo, context), separators=(",", ":"))
     if provider == "vercel":
         headers = {
             "Authorization": f"Bearer {api_key}",
@@ -84,4 +96,5 @@ def query(topo: dict[str, Any], threshold: float, timeout_s: float) -> EntityRes
         model=body.get("model", model),
         latency_ms=latency_ms,
         suggestions=parse_answers(answers, labels, threshold),
+        judgments=extract_judgments(answers),
     )

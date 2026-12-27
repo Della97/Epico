@@ -14,6 +14,7 @@ import json
 import subprocess
 import sys
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -21,10 +22,15 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
-from common import EntityResult  # noqa: E402
+from common import (  # noqa: E402
+    EntityResult,
+    compact_history_entry,
+    resolve_policy,
+    strip_precomputed,
+)
 
 DEFAULT_THRESHOLD = 0.5
-ENTITY_NAMES = ("jev", "gemini", "rule")
+ENTITY_NAMES = ("jev", "gemini", "openjev", "rule", "rule_cooldown")
 
 
 def fetch_topology(run_dir: str | None, window_s: int | None) -> tuple[int, dict[str, Any] | None, str]:
@@ -99,6 +105,9 @@ def print_result(topo: dict[str, Any], res: EntityResult) -> None:
         f"[{ts}] gen={gen}  t={t_s:.1f}s  pool={live}/{total}  "
         f"entity={res.entity} ({res.model})  latency={res.latency_ms:.1f} ms"
     )
+    if res.judgments:
+        j_parts = [f"{k}={v:.2f}" for k, v in res.judgments.items()]
+        print("  judgments: " + "  ".join(j_parts))
     if not res.suggestions:
         print("  - hold (no optimizations suggested)")
     else:
@@ -106,6 +115,27 @@ def print_result(topo: dict[str, Any], res: EntityResult) -> None:
             tag = "  [primary]" if s.primary else ""
             print(f"  - {s.action:<32} (p={s.probability:.2f}){tag}")
     sys.stdout.flush()
+
+
+def check_judgment_gates(
+    judgments: dict[str, float],
+    min_sustained: float,
+    max_thrash: float,
+    min_policy_aligned: float,
+) -> str | None:
+    """Return a block reason string if judgment gates reject a morph, else None."""
+    if not judgments:
+        return None
+    sustained = judgments.get("is_sustained_shift")
+    if sustained is not None and sustained < min_sustained:
+        return f"is_sustained_shift={sustained:.2f} < {min_sustained:.2f}"
+    thrash = judgments.get("thrash_risk")
+    if thrash is not None and thrash > max_thrash:
+        return f"thrash_risk={thrash:.2f} > {max_thrash:.2f}"
+    aligned = judgments.get("policy_aligned")
+    if aligned is not None and aligned < min_policy_aligned:
+        return f"policy_aligned={aligned:.2f} < {min_policy_aligned:.2f}"
+    return None
 
 
 def load_entities(names: list[str]) -> dict[str, Any]:
@@ -123,10 +153,18 @@ def parse_args() -> argparse.Namespace:
     )
     p.add_argument("--jev", action="store_true", help="Load jev.py (prompts/JEV.md).")
     p.add_argument("--gemini", action="store_true", help="Load gemini.py (prompts/GEMINI.md).")
+    p.add_argument("--openjev", action="store_true", help="Load openjev.py (local MLX /score server at OPENJEV_ENDPOINT).")
     p.add_argument("--rule", action="store_true", help="Load rule.py (deterministic baseline).")
+    p.add_argument("--rule-cooldown", action="store_true", help="Load rule_cooldown.py (greedy + persistence + cooldown).")
+    p.add_argument("--policy", default=None, help="Policy preset (throughput, slo_safe, budget_strict) or custom text.")
+    p.add_argument("--history-len", type=int, default=6, help="Rolling history snapshots sent to entities (0 to disable, default: 6).")
+    p.add_argument("--min-sustained", type=float, default=0.65, help="Min is_sustained_shift prob to apply morph (default: 0.65).")
+    p.add_argument("--max-thrash", type=float, default=0.55, help="Max thrash_risk prob to apply morph (default: 0.55).")
+    p.add_argument("--min-policy-aligned", type=float, default=0.55, help="Min policy_aligned prob to apply morph (default: 0.55).")
+    p.add_argument("--raw-snapshot", action="store_true", help="Strip precomputed bottleneck and fusion-gain fields before sending to any arm.")
     p.add_argument("--run-dir", default=None, help="Run directory passed to `epico ctl`.")
     p.add_argument("--window-s", type=int, default=None, help="Topology stats window in seconds.")
-    p.add_argument("--interval", type=float, default=3.0, help="Poll interval in seconds (default: 3).")
+    p.add_argument("--interval", type=float, default=1.0, help="Poll interval in seconds (default: 3).")
     p.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD, help="Min probability to display/apply (default: 0.5).")
     p.add_argument("--timeout", type=float, default=15.0, help="Entity HTTP timeout in seconds (default: 15).")
     p.add_argument("--apply", action="store_true", help="Submit primary fuse/split action via `epico ctl submit`.")
@@ -139,10 +177,13 @@ def main() -> int:
     args = parse_args()
     selected = [name for name in ENTITY_NAMES if getattr(args, name, False)]
     if not selected:
-        print("error: select at least one entity (--jev, --gemini, or --rule)", file=sys.stderr)
+        print("error: select at least one entity (--jev, --gemini, --openjev, --rule, or --rule-cooldown)", file=sys.stderr)
         return 2
 
     entities = load_entities(selected)
+    policy_text = resolve_policy(args.policy)
+    history: deque[dict[str, Any]] = deque(maxlen=max(0, args.history_len))
+    recent_morphs: deque[dict[str, Any]] = deque(maxlen=10)
 
     try:
         while True:
@@ -160,9 +201,24 @@ def main() -> int:
                 time.sleep(args.interval)
                 continue
 
+            entity_topo = strip_precomputed(topo) if args.raw_snapshot else topo
+
+            if args.history_len > 0:
+                history.append(compact_history_entry(entity_topo, raw=args.raw_snapshot))
+
+            context: dict[str, Any] | None = None
+            if policy_text or args.history_len > 0 or args.raw_snapshot:
+                context = {
+                    "policy_name": args.policy,
+                    "policy": policy_text,
+                    "history": list(history) if args.history_len > 0 else None,
+                    "recent_morphs": list(recent_morphs),
+                    "raw": args.raw_snapshot,
+                }
+
             for name, mod in entities.items():
                 try:
-                    res = mod.query(topo, args.threshold, args.timeout)
+                    res = mod.query(entity_topo, args.threshold, args.timeout, context=context)
                     print_result(topo, res)
                     if args.apply and len(entities) == 1:
                         in_flight = bool(topo.get("morph_in_flight"))
@@ -170,9 +226,24 @@ def main() -> int:
                         settled = since is None or float(since) >= args.settle_s
                         primary = next((s for s in res.suggestions if s.primary), None)
                         if primary and not in_flight and settled and primary.probability >= args.threshold:
-                            ok, reply = submit_action(args.run_dir, primary.action, topo)
-                            print(f"    -> apply {primary.action}: ok={ok} {reply}")
-                            sys.stdout.flush()
+                            gate_err = check_judgment_gates(
+                                res.judgments,
+                                args.min_sustained,
+                                args.max_thrash,
+                                args.min_policy_aligned,
+                            )
+                            if gate_err:
+                                print(f"    -> gated {primary.action}: {gate_err}")
+                                sys.stdout.flush()
+                            else:
+                                ok, reply = submit_action(args.run_dir, primary.action, topo)
+                                recent_morphs.append({
+                                    "t_s": round(float(topo.get("t_s") or 0.0), 1),
+                                    "action": primary.action,
+                                    "ok": ok,
+                                })
+                                print(f"    -> apply {primary.action}: ok={ok} {reply}")
+                                sys.stdout.flush()
                 except Exception as exc:
                     print(f"[{time.strftime('%H:%M:%S')}] {name} error: {exc}", file=sys.stderr)
                     if args.once:

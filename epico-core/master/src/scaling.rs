@@ -4,6 +4,7 @@
 //! observes torn `min > max` pairs across concurrent updates.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -110,5 +111,91 @@ impl ScalingTable {
             .expect("scaling table poisoned")
             .get(stage)
             .cloned()
+    }
+}
+
+/// Shared live replica budget across all autoscalers (`sum(live_replicas) <= limit`).
+///
+/// When `limit` is `None`, acquisition always succeeds so legacy configs without
+/// `intents.budget.max_instances` behave identically to before.
+pub(crate) struct ReplicaBudget {
+    limit: Option<usize>,
+    used: AtomicUsize,
+    /// Active stages currently at 0 replicas (reserved for 0 -> 1 cold start).
+    cold_stages: AtomicUsize,
+    /// Stages currently wanting to scale up but blocked by `limit`.
+    starved: AtomicUsize,
+}
+
+impl ReplicaBudget {
+    pub(crate) fn new(limit: Option<usize>) -> Self {
+        Self {
+            limit,
+            used: AtomicUsize::new(0),
+            cold_stages: AtomicUsize::new(0),
+            starved: AtomicUsize::new(0),
+        }
+    }
+
+    /// Try to reserve one replica slot.
+    /// `is_cold_start = true` bypasses the cold-stage reservation so 0 -> 1
+    /// always succeeds while any slot remains in `limit`.
+    pub(crate) fn try_acquire(&self, is_cold_start: bool) -> bool {
+        let Some(limit) = self.limit else {
+            self.used.fetch_add(1, Ordering::Relaxed);
+            return true;
+        };
+        let mut cur = self.used.load(Ordering::Acquire);
+        loop {
+            let reserve = if is_cold_start {
+                0
+            } else {
+                self.cold_stages.load(Ordering::Acquire)
+            };
+            if cur.saturating_add(reserve) >= limit {
+                return false;
+            }
+            match self.used.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    pub(crate) fn release(&self) {
+        self.used.fetch_sub(1, Ordering::Release);
+    }
+
+    pub(crate) fn inc_cold(&self) {
+        self.cold_stages.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn dec_cold(&self) {
+        self.cold_stages.fetch_sub(1, Ordering::Release);
+    }
+
+    pub(crate) fn add_starved(&self) {
+        self.starved.fetch_add(1, Ordering::Release);
+    }
+
+    pub(crate) fn sub_starved(&self) {
+        self.starved.fetch_sub(1, Ordering::Release);
+    }
+
+    pub(crate) fn is_starved(&self) -> bool {
+        self.starved.load(Ordering::Acquire) > 0
+    }
+
+    pub(crate) fn limit(&self) -> Option<usize> {
+        self.limit
+    }
+
+    pub(crate) fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
     }
 }

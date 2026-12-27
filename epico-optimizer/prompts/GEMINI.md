@@ -39,3 +39,12 @@ Increase replicas for bottleneck/busy stage '{name}' to drain its queue.
 
 ## primary_scale_down
 Reduce replicas for underutilized stage '{name}' to free pool slots.
+
+## is_sustained_shift
+Looking at `history` and `current`, has the bottleneck or fusion opportunity remained consistent across multiple recent polls (a sustained regime shift) rather than spiking briefly, oscillating, or being a micro-burst?
+
+## thrash_risk
+Given `since_last_morph_s`, `recent_morphs`, and `history`, is there a high risk that triggering a stop-the-world morph right now will cause thrashing, oscillate back soon, or hurt tail latency without enough payback time?
+
+## policy_aligned
+Active operator policy: "{policy}". Taking the trade-offs in `current`, `history`, and `recent_morphs` into account, does triggering a topology morph right now align with this policy?

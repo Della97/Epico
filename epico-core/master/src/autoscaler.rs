@@ -45,6 +45,66 @@ use crate::worker::{
     forward_eos_direct, spawn_worker, OutputSpec, WorkerChain, WorkerHandle, WorkerSpawnArgs,
 };
 
+/// Fast yield cooldown used when the global `ReplicaBudget` is saturated and
+/// another stage is waiting for a slot while this stage is downstream-blocked
+/// or quiet with spare replicas.
+const YIELD_COOLDOWN_MS: u64 = 1_000;
+
+/// Per-autoscaler RAII guard that tracks this stage's `cold_stages` and
+/// `starved` contributions on [`crate::scaling::ReplicaBudget`] and clears
+/// them on any exit path (normal drain, EOS, or error).
+struct BudgetGuard<'a> {
+    budget: &'a crate::scaling::ReplicaBudget,
+    is_cold: bool,
+    is_starved: bool,
+}
+
+impl<'a> BudgetGuard<'a> {
+    fn new(budget: &'a crate::scaling::ReplicaBudget) -> Self {
+        budget.inc_cold();
+        Self {
+            budget,
+            is_cold: true,
+            is_starved: false,
+        }
+    }
+
+    fn set_cold(&mut self, cold: bool) {
+        if cold == self.is_cold {
+            return;
+        }
+        if cold {
+            self.budget.inc_cold();
+        } else {
+            self.budget.dec_cold();
+        }
+        self.is_cold = cold;
+    }
+
+    fn set_starved(&mut self, starved: bool) {
+        if starved == self.is_starved {
+            return;
+        }
+        if starved {
+            self.budget.add_starved();
+        } else {
+            self.budget.sub_starved();
+        }
+        self.is_starved = starved;
+    }
+}
+
+impl Drop for BudgetGuard<'_> {
+    fn drop(&mut self) {
+        if self.is_cold {
+            self.budget.dec_cold();
+        }
+        if self.is_starved {
+            self.budget.sub_starved();
+        }
+    }
+}
+
 /// Queue-threshold regulator decision for one observation window. Downstream
 /// blockage suppresses horizontal scale-up once a stage is live: adding more
 /// producers to a full boundary can only amplify pressure. A zero-replica
@@ -439,6 +499,8 @@ pub(crate) fn run_autoscaler_loop(
     // `min`, `max` and `queue_up`, read every tick so `set-scaling` can retune
     // a running stage. See `scaling.rs`.
     scaling: Arc<crate::scaling::ScalingParams>,
+    // Shared live replica budget (`sum(live_replicas) <= limit`).
+    budget: Arc<crate::scaling::ReplicaBudget>,
 ) {
     let boot = scaling.snapshot();
     let startup_target = boot.min.max(initial_replicas.min(boot.max));
@@ -651,9 +713,11 @@ pub(crate) fn run_autoscaler_loop(
     let mut tick_period = fast_tick;
     let mut timing_cursor = TimingCursor::default();
     let mut votes = RegulatorVotes::default();
+    let mut yield_ms: u64 = 0;
     let mut ms_since_spawn: u64 = u64::MAX;
     let mut warmup_target: usize = initial_replicas.min(boot.max);
     let mut has_pending_cs_backfill = false;
+    let mut budget_guard = BudgetGuard::new(&budget);
 
     loop {
         std::thread::sleep(tick_period);
@@ -710,6 +774,7 @@ pub(crate) fn run_autoscaler_loop(
                 // Reclaim only after join proves the old owner has completely
                 // terminated and dropped all queue handles.
                 free_indices.insert(replica_idx);
+                budget.release();
                 false
             } else {
                 true
@@ -717,6 +782,7 @@ pub(crate) fn run_autoscaler_loop(
         });
         let current = workers.len();
         live_replicas.store(current, Ordering::Relaxed);
+        budget_guard.set_cold(current == 0);
         if !stage_ready.load(Ordering::Acquire)
             && workers.iter().filter(|worker| worker.is_ready()).count() >= startup_target
         {
@@ -1009,9 +1075,33 @@ pub(crate) fn run_autoscaler_loop(
         };
 
         if let Some(reason) = spawn_reason {
+            let is_cold = reason == "cold_start" || current == 0;
+            if !budget.try_acquire(is_cold) {
+                if reason == "scale_up" {
+                    budget_guard.set_starved(true);
+                }
+                let due = last_slo_warn
+                    .map(|t| now.saturating_duration_since(t) >= SLO_WARN_INTERVAL)
+                    .unwrap_or(true);
+                if due {
+                    last_slo_warn = Some(now);
+                    warn!(
+                        log,
+                        "scale up deferred: global replica budget exhausted",
+                        stage = stage.name,
+                        reason = reason,
+                        current = current,
+                        used = budget.used(),
+                        limit = budget.limit().unwrap_or(0)
+                    );
+                }
+                continue;
+            }
+            budget_guard.set_starved(false);
             let decision_ts = epico_logger::wall_now();
             if worker_chain.is_empty() {
                 if let Err(error) = compile_chain_now(&mut worker_chain) {
+                    budget.release();
                     crate::telemetry::fail_run(
                         &telemetry,
                         &stage.name,
@@ -1045,6 +1135,7 @@ pub(crate) fn run_autoscaler_loop(
                 ),
             }
             let Some(replica_idx) = free_indices.pop_first() else {
+                budget.release();
                 warn!(log, "no free replica index; deferring spawn", live = workers.len());
                 continue;
             };
@@ -1052,6 +1143,7 @@ pub(crate) fn run_autoscaler_loop(
                 Ok(io) => io,
                 Err(error) => {
                     free_indices.insert(replica_idx);
+                    budget.release();
                     crate::telemetry::fail_run(
                         &telemetry,
                         &stage.name,
@@ -1111,8 +1203,19 @@ pub(crate) fn run_autoscaler_loop(
             ms_since_spawn = 0;
             continue;
         }
+        budget_guard.set_starved(false);
 
-        if votes.down_ms >= cooldown_down_ms && current > min_rep {
+        let yield_candidate = budget.is_starved()
+            && current > min_rep.max(1)
+            && (output_pressure == Some(true) || qd <= queue_down);
+        if yield_candidate {
+            yield_ms = yield_ms.saturating_add(elapsed_ms);
+        } else {
+            yield_ms = 0;
+        }
+
+        if (votes.down_ms >= cooldown_down_ms || yield_ms >= YIELD_COOLDOWN_MS) && current > min_rep {
+            let yield_reason = yield_ms >= YIELD_COOLDOWN_MS && votes.down_ms < cooldown_down_ms;
             let mut drained = false;
             for w in workers.iter() {
                 if !w.drain_flag.load(Ordering::Relaxed) {
@@ -1125,11 +1228,13 @@ pub(crate) fn run_autoscaler_loop(
                 info!(log, "scale down",
                       qd = format!("{:.0}", qd),
                       current = current,
-                      min_rep = min_rep);
+                      min_rep = min_rep,
+                      budget_yield = yield_reason);
                 record_event(&telemetry, test_start, &stage.name, "drain",
                              current.saturating_sub(1), None, None, None);
             }
             votes.down_ms = 0;
+            yield_ms = 0;
         }
 
         if qd > queue_up && current >= max_rep {
@@ -1182,7 +1287,9 @@ pub(crate) fn run_autoscaler_loop(
         // The cooldown this stage is currently accumulating toward, if any.
         // Scale-up is checked first: it is the direction with the SLO on it,
         // and its cooldown is normally the shorter of the two.
-        let live_cooldown_ms = if qd > queue_up
+        let live_cooldown_ms = if yield_candidate {
+            Some(YIELD_COOLDOWN_MS)
+        } else if qd > queue_up
             && can_scale_up
             && output_pressure != Some(true)
         {
@@ -1218,6 +1325,7 @@ pub(crate) fn run_autoscaler_loop(
         workers.retain_mut(|w| {
             if w.is_finished() {
                 let _ = w.join_finished();
+                budget.release();
                 false
             } else {
                 true
