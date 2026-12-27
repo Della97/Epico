@@ -23,7 +23,8 @@ POLICIES = ['none', 'ab_only', 'oracle', 'controller', 'capacity', *PROMPTS]
 FST = ['none', 'ab_only', 'bc_only', 'oracle', 'capacity', 'symmetric']
 # fsb: full replica budget, best static caps (examples/fuse-split-budget, made by size.py).
 # Fusing calibrate -> seal is the arm that pools the two anti-correlated peaks.
-FSB = ['none', 'bc_only', 'capacity', 'symmetric']
+# none_warm: unfused with every stage booted at min = max (no reactive scaling).
+FSB = ['none', 'none_warm', 'bc_only', 'capacity', 'symmetric']
 FS_WORKLOADS = ('fs', 'fst', 'fsb', 'reverse')
 ALL_POLICIES = sorted({*POLICIES, *REVERSE, *FST, *FSB, 'local_slm'})
 FST_MORPHS = {
@@ -42,8 +43,12 @@ def config(workload, policy, rate=None):
     if workload in ('reverse', 'fst', 'fsb'):
         name = 'pipeline_titanic.yaml' if workload == 'fst' else 'pipeline.yaml'
     text = (base / (name if fs else M100[workload])).read_text()
+    if workload == 'fsb' and policy == 'none_warm':
+        text, n = re.subn(r'min: \d+, max: (\d+)', r'min: \1, max: \1', text)
+        if n != 5:
+            raise ValueError('none_warm expects five scaling lines')
     if workload == 'fsb' and policy == 'bc_only':
-        text += '\nmorphs:\n  - { at_s: 5.0, fuse: calibrate -> seal }\n'
+        text += '\nmorphs:\n  - { at_s: 1.0, fuse: calibrate -> seal }\n'
     if workload == 'fst' and policy in FST_MORPHS:
         text += '\nmorphs:\n' + ''.join(f'  - {{ at_s: {t}, {m} }}\n' for t, m in FST_MORPHS[policy])
     if rate is not None:

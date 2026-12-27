@@ -50,7 +50,10 @@ def main():
     if work < 6:
         sys.exit('--cores too small')
     total = sum(need.values())
-    cap = {k: max(2, math.floor(work * v / total)) for k, v in need.items()}
+    # parse is light but a 2-replica cap left it ~90% busy: weight it 3x for headroom.
+    weight = dict(need, parse=3 * p)
+    total = sum(weight.values())
+    cap = {k: max(2, math.floor(work * v / total)) for k, v in weight.items()}
     cap['calibrate'] += work - sum(cap.values())  # rounding remainder
     P, B, S = cap['parse'], cap['calibrate'], cap['seal']
 
@@ -126,35 +129,35 @@ stages:
     in:  reading
     out: reading
     src: ./stages/ingest.rs
-    scaling: {{ min: 1, max: {E}, queue_up: 50, cooldown_up_s: 0.25, cooldown_down_s: 20 }}
+    scaling: {{ min: 1, max: {E}, queue_up: 50, cooldown_up_s: 0.05, cooldown_down_s: 20 }}
 
   - name: parse
     placement: local
     in:  reading
     out: reading
     src: ./stages/parse.rs
-    scaling: {{ min: 1, max: {P}, queue_up: 50, cooldown_up_s: 0.25, cooldown_down_s: 20 }}
+    scaling: {{ min: 1, max: {P}, queue_up: 50, cooldown_up_s: 0.05, cooldown_down_s: 20 }}
 
   - name: calibrate
     placement: local
     in:  reading
     out: reading
     src: ./stages/calibrate.rs
-    scaling: {{ min: 1, max: {B}, queue_up: 50, cooldown_up_s: 0.25, cooldown_down_s: 20 }}
+    scaling: {{ min: 1, max: {B}, queue_up: 50, cooldown_up_s: 0.05, cooldown_down_s: 20 }}
 
   - name: seal
     placement: local
     in:  reading
     out: reading
     src: ./stages/seal.rs
-    scaling: {{ min: 1, max: {S}, queue_up: 50, cooldown_up_s: 0.25, cooldown_down_s: 20 }}
+    scaling: {{ min: 1, max: {S}, queue_up: 50, cooldown_up_s: 0.05, cooldown_down_s: 20 }}
 
   - name: sink
     placement: local
     in:  reading
     out: reading
     src: ./stages/sink.rs
-    scaling: {{ min: 1, max: {E}, queue_up: 50, cooldown_up_s: 0.25, cooldown_down_s: 20 }}
+    scaling: {{ min: 1, max: {E}, queue_up: 50, cooldown_up_s: 0.05, cooldown_down_s: 20 }}
 
 edges:
   - ingest -> parse

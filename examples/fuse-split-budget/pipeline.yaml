@@ -3,15 +3,15 @@
 #
 #   ingest -> parse -> calibrate -> seal -> sink
 #
-# sum(max) = 120. Every cap is proportional to that stage's own peak demand,
+# sum(max) = 60. Every cap is proportional to that stage's own peak demand,
 # which is the best static split. calibrate peaks in phase 1 and seal in phase 2,
 # so a calibrate_seal pool covers the larger peak instead of both.
-# Model (calibrate = 1728 us/event) max phase-1 rate per arm:
-#   none       31588 ev/s
-#   ab_only    31588 ev/s
-#   bc_only    46296 ev/s
-#   oracle     32182 ev/s
-# Phase-1 rate 39000 ev/s for 60 s, then 0.27x with 80% anomalies for 60 s.
+# Model (calibrate = 1675 us/event) max phase-1 rate per arm:
+#   none       15465 ev/s
+#   ab_only    15465 ev/s
+#   bc_only    23865 ev/s
+#   oracle     16309 ev/s
+# Phase-1 rate 20000 ev/s for 60 s, then 0.27x with 80% anomalies for 60 s.
 
 package: epico:fusesplitbudget@1.0.0
 
@@ -30,7 +30,7 @@ source:
   kind: dataset
   placement: local
   pace: trace
-  rate: 39000
+  rate: 20000
   duration: 120
   drop_policy: drain_trace
   key_field: sensor_id
@@ -43,35 +43,35 @@ stages:
     in:  reading
     out: reading
     src: ./stages/ingest.rs
-    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 0.25, cooldown_down_s: 20 }
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 0.05, cooldown_down_s: 20 }
 
   - name: parse
     placement: local
     in:  reading
     out: reading
     src: ./stages/parse.rs
-    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 0.25, cooldown_down_s: 20 }
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 0.05, cooldown_down_s: 20 }
 
   - name: calibrate
     placement: local
     in:  reading
     out: reading
     src: ./stages/calibrate.rs
-    scaling: { min: 1, max: 55, queue_up: 50, cooldown_up_s: 0.25, cooldown_down_s: 20 }
+    scaling: { min: 1, max: 26, queue_up: 50, cooldown_up_s: 0.05, cooldown_down_s: 20 }
 
   - name: seal
     placement: local
     in:  reading
     out: reading
     src: ./stages/seal.rs
-    scaling: { min: 1, max: 59, queue_up: 50, cooldown_up_s: 0.25, cooldown_down_s: 20 }
+    scaling: { min: 1, max: 28, queue_up: 50, cooldown_up_s: 0.05, cooldown_down_s: 20 }
 
   - name: sink
     placement: local
     in:  reading
     out: reading
     src: ./stages/sink.rs
-    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 0.25, cooldown_down_s: 20 }
+    scaling: { min: 1, max: 2, queue_up: 50, cooldown_up_s: 0.05, cooldown_down_s: 20 }
 
 edges:
   - ingest -> parse
@@ -85,7 +85,7 @@ fusible:
 
 intents:
   latency: { p99_ms: 100 }
-  budget:  { max_instances: 120, max_cores: 120 }
+  budget:  { max_instances: 60, max_cores: 60 }
 
 deploy:
   host: localhost

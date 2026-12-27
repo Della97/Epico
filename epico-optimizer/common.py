@@ -116,13 +116,6 @@ def build_questions(
 
     for stage in topo.get("stages") or []:
         name = stage.get("name", "")
-        replicas = stage.get("replicas", 0)
-        max_r = stage.get("max", 0)
-        skip_up = bool(stage.get("backpressured")) and not bool(stage.get("is_bottleneck"))
-        if replicas < max_r and not skip_up:
-            primary_criteria[f"scale_up:{name}"] = p["primary_scale_up"].format(name=name)
-        if replicas > 1:
-            primary_criteria[f"scale_down:{name}"] = p["primary_scale_down"].format(name=name)
         questions[f"scale__{name}"] = {
             "type": "choice",
             "instructions": p["scale_question"].format(name=name),
@@ -133,11 +126,12 @@ def build_questions(
             },
         }
 
-    questions["primary_action"] = {
-        "type": "choice",
-        "instructions": p["primary_action"],
-        "criteria": primary_criteria,
-    }
+    if len(primary_criteria) >= 2:
+        questions["primary_action"] = {
+            "type": "choice",
+            "instructions": p["primary_action"],
+            "criteria": primary_criteria,
+        }
     return questions, labels
 
 

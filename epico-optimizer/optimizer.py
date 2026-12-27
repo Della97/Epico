@@ -130,7 +130,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD, help="Min probability to display/apply (default: 0.5).")
     p.add_argument("--timeout", type=float, default=15.0, help="Entity HTTP timeout in seconds (default: 15).")
     p.add_argument("--apply", action="store_true", help="Submit primary fuse/split action via `epico ctl submit`.")
-    p.add_argument("--settle-s", type=float, default=5.0, help="Min seconds after last morph before applying (default: 5).")
+    p.add_argument("--settle-s", type=float, default=1.0, help="Min seconds after last morph before applying (default: 1).")
     p.add_argument("--once", action="store_true", help="Run a single poll and exit.")
     return p.parse_args()
 

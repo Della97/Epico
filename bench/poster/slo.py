@@ -35,7 +35,7 @@ def p99(values):
     return xs[math.ceil(.99 * len(xs)) - 1]
 
 
-def score(rd, workload, policy, slo_ms, window_s):
+def score(rd, workload, policy, slo_ms, window_s, warmup_s=0):
     result = measure(rd, workload, policy)
     s = json.loads((rd/'master_summary.json').read_text())
     storm = result.get('storm_s')
@@ -43,7 +43,7 @@ def score(rd, workload, policy, slo_ms, window_s):
     rows = [(recv - ms / 1000 - start, ms) for recv, ms, *_ in s['events']['rows']]
     buckets = defaultdict(list)
     for t, ms in rows:
-        if 0 <= t < 120:
+        if warmup_s <= t < 120:
             buckets[int(t // window_s)].append(ms)
     windows = [(i * window_s, p99(v)) for i, v in sorted(buckets.items()) if len(v) >= MIN_SAMPLES]
 
@@ -72,7 +72,7 @@ def score(rd, workload, policy, slo_ms, window_s):
     )
 
 
-def collect(roots, slo_ms, window_s):
+def collect(roots, slo_ms, window_s, warmup_s=0):
     out = []
     for root in roots:
         for path in sorted(root.glob('*/*/*/*/run_*/master_summary.json')):
@@ -84,7 +84,7 @@ def collect(roots, slo_ms, window_s):
                 continue
             row = dict(root=str(root), workload=meta['workload'], policy=meta['policy'],
                        rep=meta['rep'], rate=meta.get('rate', 24000))
-            row.update(score(path.parent, meta['workload'], meta['policy'], slo_ms, window_s))
+            row.update(score(path.parent, meta['workload'], meta['policy'], slo_ms, window_s, warmup_s))
             out.append(row)
     return out
 
@@ -134,10 +134,12 @@ def main():
     parser.add_argument('--slo-ms', type=float, required=True)
     parser.add_argument('--window-s', type=int, default=5)
     parser.add_argument('--frontier', action='store_true')
+    parser.add_argument('--warmup-s', type=float, default=0,
+                        help='ignore events scheduled in the first N seconds (start-up ramp)')
     parser.add_argument('--need', type=float, default=95.0, help='attainment %% that counts as sustained')
     parser.add_argument('--plot', action='store_true')
     args = parser.parse_args()
-    rows = collect(args.roots, args.slo_ms, args.window_s)
+    rows = collect(args.roots, args.slo_ms, args.window_s, args.warmup_s)
     if not rows:
         raise SystemExit('no validated fuse-split runs found')
     dest = args.roots[0]
