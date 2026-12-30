@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,6 +35,9 @@ use crate::spsc::{EdgeInSrc, EdgeOut};
 
 const RPC_ACCEPT_POLL: Duration = Duration::from_millis(50);
 const RPC_IO_TIMEOUT: Duration = Duration::from_secs(15);
+// A worker can wait for both drain and replacement readiness. Leave room
+// for compilation and cleanup beyond the individual transition deadlines.
+const RPC_TRANSACTION_TIMEOUT: Duration = crate::morph::DEFAULT_TRANSITION_TIMEOUT.saturating_mul(3);
 const TELEMETRY_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_RPC_LINE: u64 = 256 * 1024;
 
@@ -412,19 +415,40 @@ impl Drop for SourceForwarder {
 // Worker Node RPC Server & Client (Coordinator <-> Worker Node)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
 struct WorkerRpcClient {
     host_name: String,
     rpc_addr: String,
+    next_tx: AtomicU64,
 }
 
 impl WorkerRpcClient {
     fn call(&self, req: &Value) -> Result<Value, String> {
+        self.check_reply(self.exchange(req, RPC_IO_TIMEOUT)?)
+    }
+
+    fn transaction(&self, dep: &Deployer, mut req: Value) -> Result<Value, String> {
+        // A missing reply does not tell us whether the worker committed. Retry
+        // the same operation ID, never a new spawn or an unconditional retire.
+        let id = self.next_tx.fetch_add(1, Ordering::Relaxed);
+        req["tx_id"] = json!(id);
+        let reply = self.exchange(&req, RPC_TRANSACTION_TIMEOUT).or_else(|first| {
+            warn!(dep.log, "retrying worker transaction", host = self.host_name.as_str(),
+                  tx_id = id, reason = first.as_str());
+            self.exchange(&req, RPC_TRANSACTION_TIMEOUT).map_err(|second| {
+                let reason = format!("worker transaction {id} outcome unknown: {second}");
+                crate::telemetry::fail_run(&dep.telemetry, &self.host_name, "cluster.rpc", &reason);
+                reason
+            })
+        })?;
+        self.check_reply(reply)
+    }
+
+    fn exchange(&self, req: &Value, read_timeout: Duration) -> Result<Value, String> {
         let mut stream = TcpStream::connect(&self.rpc_addr)
             .map_err(|e| format!("worker {:?} ({}) connect failed: {e}", self.host_name, self.rpc_addr))?;
         let _ = stream.set_nodelay(true);
         stream
-            .set_read_timeout(Some(RPC_IO_TIMEOUT))
+            .set_read_timeout(Some(read_timeout))
             .and_then(|_| stream.set_write_timeout(Some(RPC_IO_TIMEOUT)))
             .map_err(|e| format!("worker {:?} socket timeout setup failed: {e}", self.host_name))?;
         writeln!(stream, "{req}")
@@ -439,7 +463,14 @@ impl WorkerRpcClient {
         }
         let val: Value = serde_json::from_str(line.trim())
             .map_err(|e| format!("worker {:?} invalid JSON: {e}", self.host_name))?;
-        if val.get("ok").and_then(Value::as_bool) == Some(false) {
+        if val.get("ok").and_then(Value::as_bool).is_none() {
+            return Err(format!("worker {:?} missing RPC status", self.host_name));
+        }
+        Ok(val)
+    }
+
+    fn check_reply(&self, val: Value) -> Result<Value, String> {
+        if val["ok"] == false {
             let err = val
                 .get("error")
                 .and_then(Value::as_str)
@@ -447,6 +478,36 @@ impl WorkerRpcClient {
             return Err(format!("worker {:?}: {err}", self.host_name));
         }
         Ok(val)
+    }
+}
+
+// The coordinator serializes topology changes. Only the most recent reply
+// can be retried. Hold the lock through execution so a retry that arrives
+// before readiness waits for the original result. Status RPCs bypass it.
+#[derive(Default)]
+struct WorkerTransactions {
+    last: Mutex<Option<(u64, Value, Value)>>,
+}
+
+impl WorkerTransactions {
+    fn dispatch(&self, dep: &Deployer, req: &Value, log: &Logger) -> Value {
+        let Some(id) = req.get("tx_id").and_then(Value::as_u64) else {
+            return dispatch_worker_rpc(dep, req, log);
+        };
+        let mut last = self.last.lock().expect("worker transaction lock poisoned");
+        if let Some((prev, request, reply)) = last.as_ref() {
+            if id == *prev && req == request {
+                return reply.clone();
+            }
+            if id <= *prev {
+                return json!({"ok": false, "error": "stale or conflicting worker transaction"});
+            }
+        }
+        // The coordinator's local budget guard cannot freeze this worker.
+        let _budget = dep.budget.pause_scale_ups_for_morph();
+        let reply = dispatch_worker_rpc(dep, req, log);
+        *last = Some((id, req.clone(), reply.clone()));
+        reply
     }
 }
 
@@ -477,6 +538,7 @@ pub(crate) fn run_worker_rpc_server(
         let _ = std::fs::File::create(rf);
     }
 
+    let transactions = Arc::new(WorkerTransactions::default());
     while !crate::supervisor::SHUTDOWN.load(Ordering::Acquire) {
         let failed = dep.unexpectedly_finished_stages();
         if !dep.morph_in_flight().load(Ordering::Relaxed) && !failed.is_empty() {
@@ -494,7 +556,8 @@ pub(crate) fn run_worker_rpc_server(
             Ok((stream, _)) => {
                 let d = dep.clone();
                 let l = log.clone();
-                std::thread::spawn(move || handle_worker_client(d, stream, l));
+                let tx = transactions.clone();
+                std::thread::spawn(move || handle_worker_client(d, stream, l, &tx));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(RPC_ACCEPT_POLL);
@@ -509,7 +572,12 @@ pub(crate) fn run_worker_rpc_server(
     Ok(())
 }
 
-fn handle_worker_client(dep: Arc<Deployer>, stream: TcpStream, log: Logger) {
+fn handle_worker_client(
+    dep: Arc<Deployer>,
+    stream: TcpStream,
+    log: Logger,
+    transactions: &WorkerTransactions,
+) {
     let _ = stream.set_nodelay(true);
     if stream
         .set_nonblocking(false)
@@ -526,7 +594,7 @@ fn handle_worker_client(dep: Arc<Deployer>, stream: TcpStream, log: Logger) {
         return;
     }
     let resp = match serde_json::from_slice::<Value>(&buf) {
-        Ok(req) => dispatch_worker_rpc(&dep, &req, &log),
+        Ok(req) => transactions.dispatch(&dep, &req, &log),
         Err(e) => json!({"ok": false, "error": format!("invalid json: {e}")}),
     };
     let _ = writeln!(out, "{resp}");
@@ -580,7 +648,9 @@ fn dispatch_worker_rpc(dep: &Deployer, req: &Value, log: &Logger) -> Value {
             let need_pump = req.get("need_pump").and_then(Value::as_bool).unwrap_or(false);
             let generation = req.get("generation").and_then(Value::as_u64).unwrap_or(0);
             match dep.hosted_spawn_stage(stage, halves, initial, scaling, out_routes, need_pump, generation) {
-                Ok(pump_uri) => json!({"ok": true, "pump_uri": pump_uri}),
+                Ok((pump_uri, started)) => {
+                    json!({"ok": true, "pump_uri": pump_uri, "initial_replicas": started})
+                }
                 Err(e) => json!({"ok": false, "error": e}),
             }
         }
@@ -734,6 +804,7 @@ impl ClusterCoordinator {
             let client = WorkerRpcClient {
                 host_name: name.clone(),
                 rpc_addr: addr,
+                next_tx: AtomicU64::new(1),
             };
             let pong = client.call(&json!({"cmd": "ping"}))?;
             info!(log, "connected to cluster worker", host = name.as_str(), reply = pong.to_string());
@@ -807,7 +878,7 @@ impl ClusterCoordinator {
             };
             let out_routes = coord.compute_out_routes(dep, &stage_name, &meta.host)?;
             let need_pump = coord.stage_needs_pump(dep, &stage_name, &meta.host);
-            let pump_uri = coord.node_spawn_stage(
+            let (pump_uri, _) = coord.node_spawn_stage(
                 dep,
                 &meta.host,
                 &stage_name,
@@ -1075,7 +1146,7 @@ impl ClusterCoordinator {
         out_routes: Vec<OutRoute>,
         need_pump: bool,
         generation: u64,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<(Option<String>, usize), String> {
         if host == self.this_host {
             dep.hosted_spawn_stage(
                 stage,
@@ -1091,7 +1162,7 @@ impl ClusterCoordinator {
                 .workers
                 .get(host)
                 .ok_or_else(|| format!("unknown worker host {host:?}"))?;
-            let resp = client.call(&json!({
+            let resp = client.transaction(dep, json!({
                 "cmd": "spawn_stage",
                 "stage": stage,
                 "halves": halves,
@@ -1101,10 +1172,10 @@ impl ClusterCoordinator {
                 "need_pump": need_pump,
                 "generation": generation,
             }))?;
-            Ok(resp
-                .get("pump_uri")
-                .and_then(Value::as_str)
-                .map(str::to_owned))
+            let uri = resp.get("pump_uri").and_then(Value::as_str).map(str::to_owned);
+            let started = resp.get("initial_replicas").and_then(Value::as_u64)
+                .map_or(initial, |n| n as usize);
+            Ok((uri, started))
         }
     }
 
@@ -1123,7 +1194,7 @@ impl ClusterCoordinator {
                 .workers
                 .get(host)
                 .ok_or_else(|| format!("unknown worker host {host:?}"))?;
-            client.call(&json!({
+            client.transaction(dep, json!({
                 "cmd": "rewire_stage",
                 "stage": stage,
                 "out_routes": out_routes,
@@ -1141,7 +1212,7 @@ impl ClusterCoordinator {
                 .workers
                 .get(host)
                 .ok_or_else(|| format!("unknown worker host {host:?}"))?;
-            client.call(&json!({"cmd": "drain_retire", "stage": stage}))?;
+            client.transaction(dep, json!({"cmd": "drain_retire", "stage": stage}))?;
             Ok(())
         }
     }
@@ -1244,17 +1315,52 @@ impl ClusterCoordinator {
 
         // 2. Prepare & spawn `stage` on `target_host`.
         let halves_opt = (!meta.fused_from.is_empty()).then(|| meta.fused_from.clone());
-        let pump_uri = self.node_spawn_stage(
+        let (pump_uri, started) = match self.node_spawn_stage(
             dep,
             target_host,
             stage,
-            halves_opt,
+            halves_opt.clone(),
             initial,
             meta.scaling,
             out_routes,
             need_pump,
             next_gen,
-        )?;
+        ) {
+            Ok(result) => result,
+            Err(e) => {
+                // The destination owns cleanup of a partially started stage.
+                // A refusal (e.g. host_full) may have created nothing at all.
+                if already_retired_src {
+                    let src_routes = self.compute_out_routes(dep, stage, &src_host)?;
+                    let src_need_pump = (is_entry && src_host != self.this_host)
+                        || upstream_phys.iter().any(|(_, h)| *h != src_host);
+                    if let Err(e2) = self.node_spawn_stage(
+                        dep,
+                        &src_host,
+                        stage,
+                        halves_opt,
+                        initial,
+                        meta.scaling,
+                        src_routes,
+                        src_need_pump,
+                        dep.current_generation(),
+                    ) {
+                        return Err(format!(
+                            "{e}; rollback respawn of {stage} on {src_host:?} also failed: {e2}"
+                        ));
+                    }
+                }
+                warn!(
+                    self.log,
+                    "cluster move rolled back",
+                    stage = stage,
+                    from = src_host.as_str(),
+                    to = target_host,
+                    reason = e.as_str()
+                );
+                return Err(e);
+            }
+        };
 
         // Update routing table to `target_host` so upstreams compute routes to `target_host`.
         {
@@ -1307,9 +1413,10 @@ impl ClusterCoordinator {
             stage = stage,
             from = src_host.as_str(),
             to = target_host,
+            initial_replicas = started,
             generation = next_gen
         );
-        Ok(initial)
+        Ok(started)
     }
 
     pub(crate) fn apply_fuse(
@@ -1348,7 +1455,7 @@ impl ClusterCoordinator {
                 .workers
                 .get(&host)
                 .ok_or_else(|| format!("unknown worker host {host:?}"))?;
-            client.call(&json!({
+            client.transaction(dep, json!({
                 "cmd": "fuse",
                 "a": a,
                 "b": b,
@@ -1412,7 +1519,7 @@ impl ClusterCoordinator {
                 .workers
                 .get(&host)
                 .ok_or_else(|| format!("unknown worker host {host:?}"))?;
-            client.call(&json!({
+            client.transaction(dep, json!({
                 "cmd": "split",
                 "fused": fused,
                 "b_out_routes": b_out_routes,

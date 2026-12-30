@@ -1279,7 +1279,7 @@ impl Deployer {
         out_routes: Vec<crate::cluster::OutRoute>,
         need_pump: bool,
         generation: u64,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<(Option<String>, usize), String> {
         let (out_edges, out_addrs) = self.resolve_local_out_routes(&out_routes)?;
         let mut dep = if let Some(ref hs) = halves.filter(|v| v.len() == 2) {
             let (a, b) = (&hs[0], &hs[1]);
@@ -1344,32 +1344,52 @@ impl Deployer {
         dep.out_edges = out_edges;
         dep.generation = generation;
 
+        // A move asks for the source's live count. Boot only what fits
+        // locally, keeping the configured floor and any cold-stage reserves.
+        let mut init = initial_replicas.min(scaling.max);
+        if let Some(limit) = self.budget.limit() {
+            let free = self.budget.available();
+            let floor = scaling.min.max(1);
+            if free < floor {
+                return Err(format!(
+                    "host_full: {} has {free} free replica slot(s) of {limit}; {stage:?} needs at least {floor}",
+                    self.config.this_host
+                ));
+            }
+            init = init.min(free);
+        }
+
+        // Reject duplicate identities and invalid components before touching
+        // any existing pump or route belonging to a live stage.
+        let mut replacements = vec![(dep, init.max(scaling.min))];
+        self.prepare_replacements(&mut replacements, &[])?;
+        let (prepared_dep, _) = replacements.pop().expect("prepared stage");
         let pump_uri = if need_pump {
             Some(self.ensure_local_pump(stage)?)
         } else {
             None
         };
 
-        let init = if initial_replicas == 0 {
-            0
-        } else {
-            initial_replicas.clamp(1, scaling.max.max(1))
-        };
-        let prep_init = init.max(scaling.min).min(scaling.max.max(1));
-        let mut replacements = vec![(dep, prep_init)];
-        self.prepare_replacements(&mut replacements, &[])?;
-        let (prepared_dep, _) = replacements.pop().expect("prepared stage");
-
+        if !self.spawn_stage(prepared_dep, init) {
+            if need_pump {
+                self.stop_local_pump(stage);
+            }
+            return Err(format!("could not spawn stage {stage:?} on {}", self.config.this_host));
+        }
+        if let Err(e) = self.wait_replacement_readiness(&[stage], self.transition_timeout) {
+            // No upstream has been rewired yet. Only this host knows that a
+            // replacement was registered and needs retirement.
+            let _ = retire_for_transaction(self, stage);
+            if need_pump {
+                self.stop_local_pump(stage);
+            }
+            return Err(e);
+        }
         self.route_overrides
             .lock()
             .expect("route_overrides poisoned")
             .insert(stage.to_owned(), out_routes);
-
-        if !self.spawn_stage(prepared_dep, init) {
-            return Err(format!("could not spawn stage {stage:?} on {}", self.config.this_host));
-        }
-        self.wait_replacement_readiness(&[stage], self.transition_timeout)?;
-        Ok(pump_uri)
+        Ok((pump_uri, init.max(scaling.min)))
     }
 
     pub(crate) fn hosted_rewire_stage(
@@ -1700,6 +1720,7 @@ fn apply(dep: &Deployer, command: MorphCommand) {
     // without any new telemetry.
     dep.record(&subject, "morph_begin", 0);
 
+    let mut rejection_reason = None;
     let ok = if let Some(coord) = dep.cluster() {
         let next_gen = current_generation.saturating_add(1);
         match &req {
@@ -1737,6 +1758,7 @@ fn apply(dep: &Deployer, command: MorphCommand) {
                             target_host = target_host,
                             reason = reason.as_str()
                         );
+                        rejection_reason = Some(reason);
                         false
                     }
                 }
@@ -1784,7 +1806,7 @@ fn apply(dep: &Deployer, command: MorphCommand) {
             if failed {
                 "topology transaction failed; run termination requested"
             } else {
-                "action preconditions were not satisfied"
+                rejection_reason.as_deref().unwrap_or("action preconditions were not satisfied")
             },
         );
     }

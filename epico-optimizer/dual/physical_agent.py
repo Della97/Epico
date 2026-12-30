@@ -575,39 +575,14 @@ class PhysicalPolicy:
                 if violates_keep_apart(name, dst):
                     continue
 
-                # Check if `dst` hosts a `prefer_colocate` fusion partner for `name`.
-                fusion_partner_on_dst: str | None = None
-                for pa, pb, _ch in active_coloc_targets:
-                    partner = pb if pa == name else (pa if pb == name else None)
-                    if partner and stages[partner].get("host") == dst:
-                        fusion_partner_on_dst = partner
-                        break
-
                 dst_free = free_slots.get(dst)
-                if fusion_partner_on_dst is None:
-                    if saturated.get(dst, False):
-                        continue
-                    if dst_free is not None and dst_free < st_demand:
-                        continue
-                else:
-                    # Co-locating with a fusion partner merges both stages into
-                    # `max(demand_a, demand_b)` slots after fusion; still reject if
-                    # `dst` is CPU-saturated.
-                    dst_host_obj = next(
-                        (x for x in (deploy.get("hosts") or []) if x.get("name") == dst),
-                        {},
-                    )
-                    dst_cpu = dst_host_obj.get("cpu_pct")
-                    if dst_cpu is not None and float(dst_cpu) >= self.cfg.cpu_high_watermark:
-                        continue
+                if saturated.get(dst, False):
+                    continue
+                if dst_free is not None and dst_free < st_demand:
+                    continue
 
                 cand = PhysicalAction(verb="move", stage=name, target_host=dst)
-                ok, _ = validate_physical_action(
-                    cand,
-                    deploy,
-                    self.host_caps,
-                    fusion_partner=fusion_partner_on_dst,
-                )
+                ok, _ = validate_physical_action(cand, deploy, self.host_caps)
                 if not ok:
                     continue
 
@@ -761,6 +736,8 @@ def run_physical_agent(
             logger.bind_run_dir(client.last_run_dir)
             bound = True
 
+        if deploy.get("eos_in_progress"):
+            eos_draining = True
         if eos_draining:
             time.sleep(policy.cfg.fast_tick_s)
             continue
@@ -794,7 +771,7 @@ def run_physical_agent(
                     elif action.verb == "set-scaling" and action.stage:
                         policy.scale_cd.record_committed(f"scale:{action.stage}", "rejected", t_s)
                 elif "action_id" in submit_resp:
-                    outcome = client.wait_result(int(submit_resp["action_id"]))
+                    outcome = client.wait_result(int(submit_resp["action_id"]), timeout_s=None)
                     if outcome.get("status") == "committed":
                         res_gen = int(outcome.get("resulting_generation") or gen)
                         if action.verb == "set-scaling" and action.stage:

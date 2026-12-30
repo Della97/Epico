@@ -541,6 +541,8 @@ def run_logical_agent(
             logger.bind_run_dir(client.last_run_dir)
             bound = True
 
+        if topo.get("eos_in_progress"):
+            eos_draining = True
         if eos_draining:
             time.sleep(policy.cfg.tick_s)
             continue
@@ -572,7 +574,7 @@ def run_logical_agent(
                         ekey = action.edge_key() or action.key()
                         policy.morph_cd.record_committed(ekey, "rejected", t_s)
                 elif "action_id" in submit_resp:
-                    outcome = client.wait_result(int(submit_resp["action_id"]))
+                    outcome = client.wait_result(int(submit_resp["action_id"]), timeout_s=None)
                     if outcome.get("status") == "committed":
                         res_gen = int(outcome.get("resulting_generation") or gen)
                         ekey = action.edge_key() or action.key()

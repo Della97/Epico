@@ -304,17 +304,10 @@ def validate_physical_action(
             demand = stage_active_demand(st)
             on_target = [s for s in stages.values() if s.get("host") == action.target_host]
             target_used = sum(stage_active_demand(s) for s in on_target)
-            if (
-                fusion_partner
-                and fusion_partner in stages
-                and stages[fusion_partner].get("host") == action.target_host
-            ):
-                p_demand = stage_active_demand(stages[fusion_partner])
-                other_used = target_used - p_demand
-                min_needed = sum(stage_min_slots(s) for s in on_target) + stage_min_slots(st)
-                projected = max(min_needed, other_used + max(demand, p_demand))
-            else:
-                projected = target_used + demand
+            # CPU demand is additive even if the pair is fused afterwards: a fused
+            # replica runs BOTH halves, so fusion removes hop overhead, not work.
+            _ = fusion_partner
+            projected = target_used + demand
             if projected > cap:
                 return False, f"host_full: target {action.target_host!r} cap {cap} exceeded (projected {projected})"
         return True, "ok"

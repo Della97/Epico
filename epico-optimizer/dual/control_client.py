@@ -203,14 +203,18 @@ class RoleControlClient:
     def wait_result(
         self,
         action_id: int,
-        timeout_s: float = 5.0,
+        timeout_s: float | None = 5.0,
         poll_s: float = 0.05,
     ) -> dict[str, Any]:
-        deadline = time.monotonic() + timeout_s
+        # A distributed move can span several worker readiness and drain
+        # waits. Agents need the final result before updating cooldowns.
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
         last: dict[str, Any] = {"status": "pending", "reason": ""}
-        while time.monotonic() < deadline:
+        while deadline is None or time.monotonic() < deadline:
             last = self.get_result(action_id)
             if last.get("status") not in ("pending", "accepted"):
                 return last
             time.sleep(poll_s)
+            if deadline is None:
+                poll_s = min(poll_s * 1.5, 0.5)
         return last

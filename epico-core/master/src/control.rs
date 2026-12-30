@@ -272,6 +272,8 @@ fn reason_code_from_text(reason: &str) -> &'static str {
         "eos_in_progress"
     } else if reason.contains("exceeds mesh capacity") {
         "ceiling_exceeded"
+    } else if reason.contains("host_full:") {
+        "host_full"
     } else if reason.contains("over budget") || reason.contains("pool capacity") {
         "over_budget"
     } else if reason.contains("co-location") {
@@ -622,6 +624,7 @@ impl Server {
             "window_s": window,
             "this_host": self.dep.config.this_host,
             "morph_in_flight": morph_in_flight,
+            "eos_in_progress": self.dep.eos_in_progress(),
             "attainment": self.overall_attainment(morph_in_flight),
             "hosts": hosts,
             "stages": stages,
@@ -1257,6 +1260,7 @@ impl Server {
             "window_s": window,
             "stats_age_s": round3((now_s - stats.t_s).max(0.0)),
             "morph_in_flight": morph_in_flight,
+            "eos_in_progress": self.dep.eos_in_progress(),
             "attainment": self.overall_attainment(morph_in_flight),
             "since_last_morph_s": last_morph_t_s.map(|t| round3(now_s - t)),
             "topology_owner": self.topo.owner,

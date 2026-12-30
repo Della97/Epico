@@ -269,6 +269,13 @@ impl ReplicaBudget {
         self.limit
     }
 
+    /// Capacity for a new stage after reserving one slot per cold stage.
+    pub(crate) fn available(&self) -> usize {
+        self.limit.unwrap_or(usize::MAX)
+            .saturating_sub(self.used())
+            .saturating_sub(self.cold_stages.load(Ordering::Acquire))
+    }
+
     pub(crate) fn used(&self) -> usize {
         self.used.load(Ordering::Relaxed)
     }

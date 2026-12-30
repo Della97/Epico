@@ -39,10 +39,14 @@ EPICO_BIN="./target/release/epico"
 echo "==> Ensuring release epico CLI is up to date..."
 cargo build --release -p epico-cli
 
-# Generate 90k dataset for fuse-split if running a fuse-split config and data_90k is missing.
-if [[ "$CONFIG" == *"fuse-split/"* ]] && [ ! -f "examples/fuse-split/data_90k/rates.csv" ]; then
-  if [ -f "examples/fuse-split/gen_data.py" ]; then
-    echo "==> Generating fuse-split data_90k dataset..."
+# Generate the fuse-split dataset the chosen config reads, if it is missing
+# (`data/` = 24k-eps base used by the 4-host config; `data_90k/` = single-host 32-core).
+if [[ "$CONFIG" == *"fuse-split/"* ]] && [ -f "examples/fuse-split/gen_data.py" ]; then
+  if grep -q "./data/rates.csv" "$CONFIG" && [ ! -f "examples/fuse-split/data/rates.csv" ]; then
+    echo "==> Generating fuse-split data/ (24k eps base) dataset..."
+    (cd examples/fuse-split && python3 gen_data.py --base 24000 --out data)
+  elif grep -q "./data_90k/rates.csv" "$CONFIG" && [ ! -f "examples/fuse-split/data_90k/rates.csv" ]; then
+    echo "==> Generating fuse-split data_90k/ dataset..."
     (cd examples/fuse-split && python3 gen_data.py --base 90000 --out data_90k)
   fi
 fi

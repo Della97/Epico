@@ -6,8 +6,10 @@
 # (`EPICO_HOST_MAX_INSTANCES=8`, `--host-caps host1:8,host2:8,host3:8,host4:8`,
 # cluster-wide `max_instances: 32`).
 #
-# Phase 1 (0..60s, 90k eps, 2% anomalies) is `calibrate`-bound;
-# Phase 2 (60..120s, ~24.3k eps, 80% anomalies) shifts pressure to `seal`.
+# Phase 1 (0..60s, 24k eps, 2% anomalies) is `calibrate`-bound (~6 cores);
+# Phase 2 (60..120s, ~6.5k eps, 80% anomalies) shifts pressure to `seal` (~6 cores).
+# Both fit inside one 8-core die. (The 90k dataset needs ~20 cores of a single
+# stage, which no 8-core host can provide: a stage lives on exactly one host.)
 # The detached Logical & Physical Agents exchange co-location / pressure hints,
 # migrate stages across hosts (`move`), and fuse/split (`parse -> calibrate`,
 # `calibrate -> seal`) over the live data stream.
@@ -41,12 +43,12 @@ source:
   kind: dataset
   placement: host1
   pace: trace
-  rate: 90000
+  rate: 24000
   duration: 120
   drop_policy: drain_trace
   key_field: sensor_id
-  trace_file: ./data_90k/rates.csv
-  payload_file: ./data_90k/payloads.csv
+  trace_file: ./data/rates.csv
+  payload_file: ./data/payloads.csv
 
 stages:
   - name: ingest
