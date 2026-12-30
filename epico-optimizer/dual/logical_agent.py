@@ -520,6 +520,7 @@ def run_logical_agent(
     history = RollingHistory(maxlen=32)
     ticks = 0
     bound = False
+    eos_draining = False
 
     while max_ticks is None or ticks < max_ticks:
         t_tick0 = time.perf_counter()
@@ -539,6 +540,10 @@ def run_logical_agent(
         if not bound and client.last_run_dir is not None:
             logger.bind_run_dir(client.last_run_dir)
             bound = True
+
+        if eos_draining:
+            time.sleep(policy.cfg.tick_s)
+            continue
 
         gen = int(topo.get("generation") or 0)
         t_s = float(topo.get("t_s") or 0.0)
@@ -560,7 +565,13 @@ def run_logical_agent(
                     triggered_by_hints=action.triggered_by_hints or None,
                     **action.to_submit_fields(),
                 )
-                if submit_resp.get("accepted") and "action_id" in submit_resp:
+                if not submit_resp.get("accepted"):
+                    if submit_resp.get("reason_code") == "eos_in_progress":
+                        eos_draining = True
+                    else:
+                        ekey = action.edge_key() or action.key()
+                        policy.morph_cd.record_committed(ekey, "rejected", t_s)
+                elif "action_id" in submit_resp:
                     outcome = client.wait_result(int(submit_resp["action_id"]))
                     if outcome.get("status") == "committed":
                         res_gen = int(outcome.get("resulting_generation") or gen)
@@ -589,6 +600,11 @@ def run_logical_agent(
                             )
                             if ka:
                                 emitted.append(ka)
+                    elif outcome.get("reason_code") == "eos_in_progress":
+                        eos_draining = True
+                    else:
+                        ekey = action.edge_key() or action.key()
+                        policy.morph_cd.record_committed(ekey, "rejected", t_s)
             except UnreachableError:
                 break
             except ControlError as exc:

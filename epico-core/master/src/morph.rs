@@ -333,22 +333,6 @@ struct PlacementTable {
 
 impl PlacementTable {
     fn from_config(config: &Config) -> Self {
-        let mut hosts: Vec<String> = Vec::new();
-        let mut push_host = |h: &str| {
-            let trimmed = h.trim();
-            if !trimmed.is_empty() && !hosts.iter().any(|x| x == trimmed) {
-                hosts.push(trimmed.to_owned());
-            }
-        };
-        push_host(&config.this_host);
-        for s in &config.pipeline {
-            push_host(&s.placement);
-        }
-        if let Ok(raw) = std::env::var("EPICO_VIRTUAL_HOSTS") {
-            for h in raw.split(',') {
-                push_host(h);
-            }
-        }
         let mut by_stage: HashMap<String, PlacementEntry> = config
             .pipeline
             .iter()
@@ -368,12 +352,27 @@ impl PlacementTable {
                     let stage = stage.trim();
                     let host = host.trim();
                     if !stage.is_empty() && !host.is_empty() {
-                        push_host(host);
                         if let Some(entry) = by_stage.get_mut(stage) {
                             entry.host = host.to_owned();
                         }
                     }
                 }
+            }
+        }
+        let mut hosts: Vec<String> = Vec::new();
+        let mut push_host = |h: &str| {
+            let trimmed = h.trim();
+            if !trimmed.is_empty() && !hosts.iter().any(|x| x == trimmed) {
+                hosts.push(trimmed.to_owned());
+            }
+        };
+        push_host(&config.this_host);
+        for entry in by_stage.values() {
+            push_host(&entry.host);
+        }
+        if let Ok(raw) = std::env::var("EPICO_VIRTUAL_HOSTS") {
+            for h in raw.split(',') {
+                push_host(h);
             }
         }
         Self { hosts, by_stage }
@@ -443,11 +442,17 @@ impl Deployer {
         state_mgr:    Arc<crate::state::StateManager>,
         transition_timeout: Duration,
     ) -> Self {
-        let budget_limit = config
-            .intents
-            .as_ref()
-            .and_then(|i| i.budget.as_ref())
-            .and_then(|b| b.max_instances);
+        let host_budget_override = std::env::var("EPICO_HOST_MAX_INSTANCES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0);
+        let budget_limit = host_budget_override.or_else(|| {
+            config
+                .intents
+                .as_ref()
+                .and_then(|i| i.budget.as_ref())
+                .and_then(|b| b.max_instances)
+        });
         let advertise_host = std::env::var("EPICO_ADVERTISE_HOST")
             .ok()
             .map(|s| s.trim().to_owned())
@@ -506,13 +511,17 @@ impl Deployer {
         self.cluster.lock().expect("cluster mutex poisoned").clone()
     }
 
-    pub(crate) fn register_known_hosts(&self, extra: &[String]) {
+    pub(crate) fn set_authoritative_hosts(&self, hosts: &[String]) {
         let mut tbl = self.placements.lock().expect("placement table poisoned");
-        for h in extra {
+        let mut clean = Vec::with_capacity(hosts.len());
+        for h in hosts {
             let trimmed = h.trim();
-            if !trimmed.is_empty() && !tbl.hosts.iter().any(|x| x == trimmed) {
-                tbl.hosts.push(trimmed.to_owned());
+            if !trimmed.is_empty() && !clean.iter().any(|x| x == trimmed) {
+                clean.push(trimmed.to_owned());
             }
+        }
+        if !clean.is_empty() {
+            tbl.hosts = clean;
         }
     }
 

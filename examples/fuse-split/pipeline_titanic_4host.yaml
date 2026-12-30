@@ -1,0 +1,109 @@
+# 4-Host Distributed fuse-split benchmark for `titanic` (Dual AMD EPYC 7551).
+#
+#   ingest (host1) -> parse (host2) -> calibrate (host3) -> seal (host4) -> sink (host1)
+#
+# Each host is pinned to an isolated 8-physical-core EPYC Zeppelin NUMA die
+# (`EPICO_HOST_MAX_INSTANCES=8`, `--host-caps host1:8,host2:8,host3:8,host4:8`,
+# cluster-wide `max_instances: 32`).
+#
+# Phase 1 (0..60s, 90k eps, 2% anomalies) is `calibrate`-bound;
+# Phase 2 (60..120s, ~24.3k eps, 80% anomalies) shifts pressure to `seal`.
+# The detached Logical & Physical Agents exchange co-location / pressure hints,
+# migrate stages across hosts (`move`), and fuse/split (`parse -> calibrate`,
+# `calibrate -> seal`) over the live data stream.
+#
+# Run:
+#   ./bench/titanic_4hosts.sh
+
+package: epico:fusesplit@1.0.0
+
+nodes:
+  - name: host1
+    host: 127.0.0.1
+    force_tcp: false
+  - name: host2
+    host: 127.0.0.1
+    force_tcp: false
+  - name: host3
+    host: 127.0.0.1
+    force_tcp: false
+  - name: host4
+    host: 127.0.0.1
+    force_tcp: false
+
+types:
+  reading:
+    sensor_id: string
+    value:     f64
+    anomaly:   bool
+
+source:
+  kind: dataset
+  placement: host1
+  pace: trace
+  rate: 90000
+  duration: 120
+  drop_policy: drain_trace
+  key_field: sensor_id
+  trace_file: ./data_90k/rates.csv
+  payload_file: ./data_90k/payloads.csv
+
+stages:
+  - name: ingest
+    placement: host1
+    in:  reading
+    out: reading
+    src: ./stages/ingest.rs
+    scaling: { min: 1, max: 2, queue_up: 50, queue_down: 12, cooldown_up_s: 0.2, cooldown_down_s: 5 }
+
+  - name: parse
+    placement: host2
+    in:  reading
+    out: reading
+    src: ./stages/parse.rs
+    scaling: { min: 1, max: 6, queue_up: 50, queue_down: 12, cooldown_up_s: 0.2, cooldown_down_s: 5 }
+
+  - name: calibrate
+    placement: host3
+    in:  reading
+    out: reading
+    src: ./stages/calibrate.rs
+    scaling: { min: 1, max: 8, queue_up: 50, queue_down: 12, cooldown_up_s: 0.2, cooldown_down_s: 5 }
+
+  - name: seal
+    placement: host4
+    in:  reading
+    out: reading
+    src: ./stages/seal.rs
+    scaling: { min: 1, max: 8, queue_up: 50, queue_down: 12, cooldown_up_s: 0.2, cooldown_down_s: 5 }
+
+  - name: sink
+    placement: host1
+    in:  reading
+    out: reading
+    src: ./stages/sink.rs
+    scaling: { min: 1, max: 2, queue_up: 50, queue_down: 12, cooldown_up_s: 0.2, cooldown_down_s: 5 }
+
+edges:
+  - ingest -> parse
+  - parse -> calibrate
+  - calibrate -> seal
+  - seal -> sink
+
+fusible:
+  - parse -> calibrate
+  - calibrate -> seal
+
+intents:
+  latency: { p99_ms: 50 }
+  budget:  { max_instances: 32, max_cores: 32 }
+
+deploy:
+  host: localhost
+  this_host: host1
+
+  source_format: binary
+  event_format:  binary
+
+  edge_impl: mpmc
+  resource_sample_interval_ms: 1000

@@ -25,6 +25,7 @@ from dual.schemas import (  # noqa: E402
     ROLE_PHYSICAL,
     Hint,
     PhysicalAction,
+    stage_active_demand,
     validate_physical_action,
 )
 
@@ -97,17 +98,23 @@ class PhysicalPolicy:
     def _host_headroom(
         self,
         deploy: dict[str, Any],
+        stages: dict[str, dict[str, Any]],
     ) -> tuple[dict[str, int | None], dict[str, bool], list[str]]:
         hosts = [h for h in (deploy.get("hosts") or []) if isinstance(h, dict) and h.get("name")]
+        used_by_host: dict[str, int] = {}
+        for st in stages.values():
+            hname = str(st.get("host") or "")
+            used_by_host[hname] = used_by_host.get(hname, 0) + stage_active_demand(st)
+
         free_slots: dict[str, int | None] = {}
         saturated: dict[str, bool] = {}
         tight: list[str] = []
         for h in hosts:
             name = str(h["name"])
-            sum_max = int(h.get("sum_max") or 0)
+            used = used_by_host.get(name, int(h.get("live_replicas") or 0))
             cpu = h.get("cpu_pct")
             cap = self.host_caps.get(name)
-            free = (cap - sum_max) if cap is not None else None
+            free = (cap - used) if cap is not None else None
             is_sat = (cpu is not None and float(cpu) >= self.cfg.cpu_high_watermark) or (
                 free is not None and free <= 0
             )
@@ -140,7 +147,7 @@ class PhysicalPolicy:
             if isinstance(s, dict) and s.get("name")
         }
         hosts = [str(h["name"]) for h in (deploy.get("hosts") or []) if isinstance(h, dict) and h.get("name")]
-        free_slots, saturated, tight_hosts = self._host_headroom(deploy)
+        free_slots, saturated, tight_hosts = self._host_headroom(deploy, stages)
         budget = deploy.get("budget") or {}
         sum_max = int(budget.get("sum_max") or 0)
         max_inst = budget.get("max_instances")
@@ -442,22 +449,21 @@ class PhysicalPolicy:
             if len(halves) < 2:
                 continue
             cur_host = str(st.get("host") or "")
-            sc = st.get("scaling") or {}
-            st_max = int(sc.get("max") or 1)
+            st_demand = stage_active_demand(st)
             host_is_tight = saturated.get(cur_host, False) or (
                 free_slots.get(cur_host) is not None and (free_slots[cur_host] or 0) <= 0
             )
-            stage_hot = bool(st.get("at_max")) or bool(st.get("pinned_at_max")) or attainment == "violated"
+            stage_hot = bool(st.get("at_max")) or bool(st.get("pinned_at_max")) or attainment == "violated" or saturated.get(cur_host, False)
             if not (host_is_tight and stage_hot):
                 continue
 
             other_hosts = [h for h in hosts if h != cur_host]
             any_single_fits = any(
                 not saturated.get(oh, False)
-                and (free_slots.get(oh) is None or (free_slots[oh] or 0) >= st_max)
+                and (free_slots.get(oh) is None or (free_slots[oh] or 0) >= st_demand)
                 for oh in other_hosts
             )
-            half_need = max(1, math.ceil(st_max / 2))
+            half_need = max(1, math.ceil(st_demand / 2))
             any_half_fits = any(
                 not saturated.get(oh, False)
                 and (free_slots.get(oh) is None or (free_slots[oh] or 0) >= half_need)
@@ -474,7 +480,7 @@ class PhysicalPolicy:
                         "halves": halves,
                         "host_id": cur_host,
                         "cpu_util": host_obj.get("cpu_pct"),
-                        "stage_max": st_max,
+                        "stage_max": st_demand,
                         "reason": "binpack_blocked",
                     },
                     ttl_s=40.0,
@@ -559,24 +565,49 @@ class PhysicalPolicy:
                 continue
 
             cur_host = str(st.get("host") or "")
-            sc = st.get("scaling") or {}
-            st_max = int(sc.get("max") or 1)
+            st_demand = stage_active_demand(st)
             live = int(st.get("replicas") or 0)
             st_members = self._logical_members(st)
 
             for dst in hosts:
                 if dst == cur_host:
                     continue
-                if saturated.get(dst, False):
-                    continue
-                dst_free = free_slots.get(dst)
-                if dst_free is not None and dst_free < st_max:
-                    continue
                 if violates_keep_apart(name, dst):
                     continue
 
+                # Check if `dst` hosts a `prefer_colocate` fusion partner for `name`.
+                fusion_partner_on_dst: str | None = None
+                for pa, pb, _ch in active_coloc_targets:
+                    partner = pb if pa == name else (pa if pb == name else None)
+                    if partner and stages[partner].get("host") == dst:
+                        fusion_partner_on_dst = partner
+                        break
+
+                dst_free = free_slots.get(dst)
+                if fusion_partner_on_dst is None:
+                    if saturated.get(dst, False):
+                        continue
+                    if dst_free is not None and dst_free < st_demand:
+                        continue
+                else:
+                    # Co-locating with a fusion partner merges both stages into
+                    # `max(demand_a, demand_b)` slots after fusion; still reject if
+                    # `dst` is CPU-saturated.
+                    dst_host_obj = next(
+                        (x for x in (deploy.get("hosts") or []) if x.get("name") == dst),
+                        {},
+                    )
+                    dst_cpu = dst_host_obj.get("cpu_pct")
+                    if dst_cpu is not None and float(dst_cpu) >= self.cfg.cpu_high_watermark:
+                        continue
+
                 cand = PhysicalAction(verb="move", stage=name, target_host=dst)
-                ok, _ = validate_physical_action(cand, deploy, self.host_caps)
+                ok, _ = validate_physical_action(
+                    cand,
+                    deploy,
+                    self.host_caps,
+                    fusion_partner=fusion_partner_on_dst,
+                )
                 if not ok:
                     continue
 
@@ -709,6 +740,7 @@ def run_physical_agent(
     history = RollingHistory(maxlen=32)
     ticks = 0
     bound = False
+    eos_draining = False
 
     while max_ticks is None or ticks < max_ticks:
         t_tick0 = time.perf_counter()
@@ -728,6 +760,10 @@ def run_physical_agent(
         if not bound and client.last_run_dir is not None:
             logger.bind_run_dir(client.last_run_dir)
             bound = True
+
+        if eos_draining:
+            time.sleep(policy.cfg.fast_tick_s)
+            continue
 
         gen = int(deploy.get("generation") or 0)
         t_s = float(deploy.get("t_s") or 0.0)
@@ -749,7 +785,15 @@ def run_physical_agent(
                     triggered_by_hints=action.triggered_by_hints or None,
                     **action.to_submit_fields(),
                 )
-                if submit_resp.get("accepted") and "action_id" in submit_resp:
+                if not submit_resp.get("accepted"):
+                    rc = submit_resp.get("reason_code")
+                    if rc == "eos_in_progress":
+                        eos_draining = True
+                    elif action.verb == "move" and action.stage:
+                        policy.move_cd.record_committed(f"move:{action.stage}", "rejected", t_s)
+                    elif action.verb == "set-scaling" and action.stage:
+                        policy.scale_cd.record_committed(f"scale:{action.stage}", "rejected", t_s)
+                elif "action_id" in submit_resp:
                     outcome = client.wait_result(int(submit_resp["action_id"]))
                     if outcome.get("status") == "committed":
                         res_gen = int(outcome.get("resulting_generation") or gen)
@@ -768,6 +812,13 @@ def run_physical_agent(
                                 )
                                 if fb:
                                     emitted.append(fb)
+                    else:
+                        if outcome.get("reason_code") == "eos_in_progress":
+                            eos_draining = True
+                        elif action.verb == "move" and action.stage:
+                            policy.move_cd.record_committed(f"move:{action.stage}", "rejected", t_s)
+                        elif action.verb == "set-scaling" and action.stage:
+                            policy.scale_cd.record_committed(f"scale:{action.stage}", "rejected", t_s)
             except UnreachableError:
                 break
             except ControlError as exc:

@@ -609,6 +609,7 @@ fn archive_provenance(
         "EPICO_EPOCH_TICK_MS",
         "EPICO_EVENT_BUDGET_MS",
         "EPICO_FUSE_IMPL",
+        "EPICO_HOST_MAX_INSTANCES",
         "EPICO_INIT_BUDGET_MS",
         "EPICO_INITIAL_PLACEMENTS",
         "EPICO_INPROC_EDGES",
@@ -1235,18 +1236,7 @@ fn cmd_cluster(
         let _ = ac.terminate_or_kill();
     }
     for (_, mut wc) in worker_children {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if let Ok(Some(_)) = wc.try_wait() {
-                break;
-            }
-            if Instant::now() >= deadline {
-                let _ = wc.kill();
-                let _ = wc.wait();
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        let _ = wc.terminate_or_kill();
     }
 
     run_res

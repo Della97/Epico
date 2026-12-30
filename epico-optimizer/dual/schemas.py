@@ -230,10 +230,25 @@ def validate_logical_action(action: LogicalAction, topo: dict[str, Any]) -> tupl
     return False, "unreachable"
 
 
+def stage_active_demand(stage: dict[str, Any]) -> int:
+    """Active replica slot demand of a stage on its host (live replicas floored by min and 1)."""
+    sc = stage.get("scaling") or {}
+    live = int(stage.get("replicas") or 0)
+    s_min = int(sc.get("min") or 0)
+    return max(live, s_min, 1)
+
+
+def stage_min_slots(stage: dict[str, Any]) -> int:
+    """Minimum guaranteed replica slots needed to boot a stage on a host."""
+    sc = stage.get("scaling") or {}
+    return max(int(sc.get("min") or 0), 1)
+
+
 def validate_physical_action(
     action: PhysicalAction,
     deploy: dict[str, Any],
     host_caps: dict[str, int] | None = None,
+    fusion_partner: str | None = None,
 ) -> tuple[bool, str]:
     """Local pre-submit closed-grammar & budget/ceiling validation for Physical Agent."""
     if action.verb not in PHYSICAL_VERBS:
@@ -273,14 +288,8 @@ def validate_physical_action(
 
         if host_caps:
             host = str(st.get("host") or "")
-            if host in host_caps and next_max > cur_max:
-                host_sum = sum(
-                    int((s.get("scaling") or {}).get("max", 0))
-                    for s in stages.values()
-                    if s.get("host") == host
-                )
-                if host_sum - cur_max + next_max > host_caps[host]:
-                    return False, f"host_full: host {host!r} cap {host_caps[host]} exceeded"
+            if host in host_caps and next_max > cur_max and next_max > host_caps[host]:
+                return False, f"host_full: stage max {next_max} > host {host!r} cap {host_caps[host]}"
         return True, "ok"
 
     if action.verb == "move":
@@ -291,14 +300,23 @@ def validate_physical_action(
         if cur_host == action.target_host:
             return False, f"already_on_host: {action.stage} already on {cur_host!r}"
         if host_caps and action.target_host in host_caps:
-            stage_max = int(sc.get("max", 1))
-            target_sum = sum(
-                int((s.get("scaling") or {}).get("max", 0))
-                for s in stages.values()
-                if s.get("host") == action.target_host
-            )
-            if target_sum + stage_max > host_caps[action.target_host]:
-                return False, f"host_full: target {action.target_host!r} cap {host_caps[action.target_host]} exceeded"
+            cap = host_caps[action.target_host]
+            demand = stage_active_demand(st)
+            on_target = [s for s in stages.values() if s.get("host") == action.target_host]
+            target_used = sum(stage_active_demand(s) for s in on_target)
+            if (
+                fusion_partner
+                and fusion_partner in stages
+                and stages[fusion_partner].get("host") == action.target_host
+            ):
+                p_demand = stage_active_demand(stages[fusion_partner])
+                other_used = target_used - p_demand
+                min_needed = sum(stage_min_slots(s) for s in on_target) + stage_min_slots(st)
+                projected = max(min_needed, other_used + max(demand, p_demand))
+            else:
+                projected = target_used + demand
+            if projected > cap:
+                return False, f"host_full: target {action.target_host!r} cap {cap} exceeded (projected {projected})"
         return True, "ok"
 
     return False, "unreachable"

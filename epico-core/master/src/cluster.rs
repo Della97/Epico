@@ -125,7 +125,28 @@ impl StageIngressPump {
             .socket(zmq::PULL)
             .map_err(|e| format!("pump {label}: PULL socket failed: {e}"))?;
         pull.set_rcvtimeo(20).ok();
-        pull.set_rcvhwm(100_000).ok();
+        // Keep `rcvhwm = 0` (unbounded user-space ZMQ pipe) on internal cluster
+        // ingress pumps so `libzmq` never mutes TCP `POLLIN` while an upstream
+        // `ZMQ_PUSH` worker retires and closes its TCP socket during `Move`/`Fuse`.
+        pull.set_rcvhwm(0).ok();
+        let mon_ep = "inproc://pump-monitor";
+        let mon_opt = if pull
+            .monitor(
+                mon_ep,
+                (zmq::SocketEvent::ACCEPTED as i32) | (zmq::SocketEvent::DISCONNECTED as i32),
+            )
+            .is_ok()
+        {
+            ctx.socket(zmq::PAIR).ok().and_then(|s| {
+                if s.connect(mon_ep).is_ok() {
+                    Some(s)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let bind_uri = format!("tcp://{bind_ip}:{port}");
         pull.bind(&bind_uri)
             .map_err(|e| format!("pump {label}: bind {bind_uri} failed: {e}"))?;
@@ -140,6 +161,34 @@ impl StageIngressPump {
         let uri = format!("tcp://{advertise_host}:{actual_port}");
         info!(log, "stage ingress pump bound", label = label, uri = uri.as_str());
 
+        fn drain_monitor(
+            mon: Option<&zmq::Socket>,
+            accepted: &mut usize,
+            disconnected: &mut usize,
+        ) {
+            let Some(m) = mon else { return };
+            while let Ok(parts) = m.recv_multipart(zmq::DONTWAIT) {
+                if let Some(first) = parts.first() {
+                    if first.len() >= 2 {
+                        let raw = u16::from_ne_bytes([first[0], first[1]]);
+                        if raw == zmq::SocketEvent::ACCEPTED.to_raw() {
+                            *accepted += 1;
+                        } else if raw == zmq::SocketEvent::DISCONNECTED.to_raw() {
+                            *disconnected += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        fn is_control_frame(b: &[u8]) -> bool {
+            b.first() == Some(&epico_wire::CONTROL_DISCRIMINATOR)
+                && matches!(
+                    epico_wire::classify_control_frame(b),
+                    Ok(epico_wire::ControlFrame::Control(_))
+                )
+        }
+
         let draining = Arc::new(AtomicBool::new(false));
         let draining_c = draining.clone();
         let label_owned = label.to_owned();
@@ -147,30 +196,116 @@ impl StageIngressPump {
             .name(format!("pump-{label_owned}"))
             .spawn(move || {
                 let _keep_ctx = ctx;
+                let mut accepted_peers: usize = 0;
+                let mut disconnected_peers: usize = 0;
+                let mut deferred_eos: Vec<(Bytes, std::time::Instant)> = Vec::new();
                 while !draining_c.load(Ordering::Acquire)
                     && !crate::supervisor::SHUTDOWN.load(Ordering::Relaxed)
                 {
                     match pull.recv_bytes(0) {
                         Ok(b) => {
-                            if !out_edge.push(Bytes::from(b), &crate::supervisor::SHUTDOWN) {
+                            if is_control_frame(&b) {
+                                // Defer EOS control markers until sibling replica TCP pipes
+                                // on `ZMQ_PULL`'s fair-queue have flushed every preceding
+                                // data frame and closed (`disconnected >= accepted`).
+                                if deferred_eos.is_empty() {
+                                    let _ = pull.set_rcvtimeo(2);
+                                }
+                                deferred_eos.push((Bytes::from(b), std::time::Instant::now()));
+                            } else if !out_edge.push(Bytes::from(b), &crate::supervisor::SHUTDOWN) {
                                 break;
                             }
                         }
-                        Err(zmq::Error::EAGAIN) => continue,
-                        Err(_) => break,
-                    }
-                }
-                // Drain any frames already delivered to the TCP buffer before upstream closed.
-                while !crate::supervisor::SHUTDOWN.load(Ordering::Relaxed) {
-                    match pull.recv_bytes(zmq::DONTWAIT) {
-                        Ok(b) => {
-                            if !out_edge.push(Bytes::from(b), &crate::supervisor::SHUTDOWN) {
-                                break;
+                        Err(zmq::Error::EAGAIN) => {
+                            drain_monitor(
+                                mon_opt.as_ref(),
+                                &mut accepted_peers,
+                                &mut disconnected_peers,
+                            );
+                            if !deferred_eos.is_empty() {
+                                let all_closed = mon_opt.is_none()
+                                    || (accepted_peers > 0 && disconnected_peers >= accepted_peers);
+                                let timed_out = deferred_eos
+                                    .first()
+                                    .is_some_and(|(_, t0)| t0.elapsed() >= Duration::from_millis(500));
+                                if all_closed || timed_out {
+                                    // Final non-blocking sweep before releasing EOS downstream.
+                                    let mut more_data = false;
+                                    while let Ok(b) = pull.recv_bytes(zmq::DONTWAIT) {
+                                        if is_control_frame(&b) {
+                                            deferred_eos.push((Bytes::from(b), std::time::Instant::now()));
+                                        } else {
+                                            more_data = true;
+                                            if !out_edge.push(Bytes::from(b), &crate::supervisor::SHUTDOWN) {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if !more_data {
+                                        for (eos_bytes, _) in deferred_eos.drain(..) {
+                                            if !out_edge.push(eos_bytes, &crate::supervisor::SHUTDOWN) {
+                                                break;
+                                            }
+                                        }
+                                        let _ = pull.set_rcvtimeo(20);
+                                    }
+                                }
                             }
+                            continue;
                         }
                         Err(_) => break,
                     }
                 }
+                let drain_start = std::time::Instant::now();
+                let mut idle_since: Option<std::time::Instant> = None;
+                while !crate::supervisor::SHUTDOWN.load(Ordering::Relaxed)
+                    && drain_start.elapsed() < Duration::from_secs(2)
+                {
+                    drain_monitor(
+                        mon_opt.as_ref(),
+                        &mut accepted_peers,
+                        &mut disconnected_peers,
+                    );
+                    let mut got_any = false;
+                    while !crate::supervisor::SHUTDOWN.load(Ordering::Relaxed) {
+                        match pull.recv_bytes(zmq::DONTWAIT) {
+                            Ok(b) => {
+                                got_any = true;
+                                if is_control_frame(&b) {
+                                    deferred_eos.push((Bytes::from(b), std::time::Instant::now()));
+                                } else if !out_edge.push(Bytes::from(b), &crate::supervisor::SHUTDOWN) {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    drain_monitor(
+                        mon_opt.as_ref(),
+                        &mut accepted_peers,
+                        &mut disconnected_peers,
+                    );
+                    if got_any {
+                        idle_since = None;
+                        continue;
+                    }
+                    if mon_opt.is_none() || disconnected_peers >= accepted_peers {
+                        let since = *idle_since.get_or_insert_with(std::time::Instant::now);
+                        if since.elapsed() >= Duration::from_millis(3) {
+                            break;
+                        }
+                    } else {
+                        idle_since = None;
+                    }
+                    let _ = pull.poll(zmq::POLLIN, 1);
+                }
+                for (eos_bytes, _) in deferred_eos.drain(..) {
+                    if !out_edge.push(eos_bytes, &crate::supervisor::SHUTDOWN) {
+                        break;
+                    }
+                }
+                drop(mon_opt);
+                drop(pull);
             })
             .map_err(|e| format!("pump {label}: thread spawn failed: {e}"))?;
 
@@ -222,7 +357,7 @@ impl SourceForwarder {
         let pusher = ctx
             .socket(zmq::PUSH)
             .map_err(|e| format!("source forwarder PUSH socket failed: {e}"))?;
-        pusher.set_sndhwm(10_000).ok();
+        pusher.set_sndhwm(2_048).ok();
         pusher
             .connect(&remote_uri)
             .map_err(|e| format!("source forwarder connect {remote_uri} failed: {e}"))?;
@@ -605,7 +740,9 @@ impl ClusterCoordinator {
             extra_hosts.push(name.clone());
             workers.insert(name, client);
         }
-        dep.register_known_hosts(&extra_hosts);
+        let mut auth_hosts = vec![dep.config.this_host.clone()];
+        auth_hosts.extend(extra_hosts);
+        dep.set_authoritative_hosts(&auth_hosts);
 
         let collector_pump = StageIngressPump::bind(
             "0.0.0.0",
