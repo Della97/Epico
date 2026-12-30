@@ -317,15 +317,63 @@ pub fn bootstrap_runtime(workspace_root: &Path, cold_start_opt: bool) -> Result<
     Ok(RuntimeBinaries { master, dispatcher })
 }
 
-pub fn spawn_agent(
+/// Optional CPU / NUMA pinning directive for a spawned node process.
+#[derive(Clone, Debug)]
+pub struct PinSpec {
+    pub cores: String,
+    pub mem_node: Option<u32>,
+}
+
+fn command_exists(bin: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|dir| dir.join(bin).is_file()))
+        .unwrap_or(false)
+}
+
+/// Build a `Command` optionally wrapped in `numactl` or `taskset -c` on Linux.
+/// Both `numactl` and `taskset` `execvp` directly into `program`, preserving PID
+/// and process-group leadership.
+pub fn pinned_command(program: &Path, pin: Option<&PinSpec>) -> Command {
+    let Some(spec) = pin else {
+        return Command::new(program);
+    };
+    if !cfg!(target_os = "linux") {
+        eprintln!(
+            "==> [pin-cores] note: CPU/NUMA pinning ({}) skipped on non-Linux host",
+            spec.cores
+        );
+        return Command::new(program);
+    }
+    if let Some(node) = spec.mem_node {
+        if command_exists("numactl") {
+            let mut cmd = Command::new("numactl");
+            cmd.arg(format!("--physcpubind={}", spec.cores))
+                .arg(format!("--membind={node}"))
+                .arg(program);
+            return cmd;
+        }
+    }
+    if command_exists("taskset") {
+        let mut cmd = Command::new("taskset");
+        cmd.arg("-c").arg(&spec.cores).arg(program);
+        return cmd;
+    }
+    eprintln!(
+        "==> [pin-cores] warning: neither `numactl` nor `taskset` found in PATH; running unpinned"
+    );
+    Command::new(program)
+}
+
+pub fn spawn_agent_pinned(
     agent_path:      &Path,
     runtime_yaml:    &Path,
     dispatcher_path: Option<&Path>,
     log_dir:         &Path,
     ready_file:      &Path,
     log_output:      Option<&std::fs::File>,
+    pin:             Option<&PinSpec>,
 ) -> Result<std::process::Child> {
-    let mut cmd = Command::new(agent_path);
+    let mut cmd = pinned_command(agent_path, pin);
     cmd.arg(runtime_yaml);
     cmd.arg("--log-dir").arg(log_dir);
     cmd.arg("--ready-file").arg(ready_file);

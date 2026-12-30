@@ -122,6 +122,11 @@ enum Commands {
         /// Optional per-host max replica slots (`node-1:8,node-2:8`) for Physical Agent.
         #[arg(long)]
         host_caps: Option<String>,
+        /// Semicolon-separated CPU/NUMA pinning map per host (and optional `agents`),
+        /// e.g. `host1=0,8,16,24,32,40,48,56@0;host2=4,12,20,28,36,44,52,60@2;agents=numa7`
+        /// or `host1=numa0;host2=numa2;host3=numa4;host4=numa6;agents=numa7`.
+        #[arg(long)]
+        pin_cores: Option<String>,
     },
     /// Generate stage crates + validate components.
     Validate {
@@ -198,6 +203,7 @@ fn main() -> Result<()> {
             control_tcp,
             with_agents,
             host_caps,
+            pin_cores,
         } => cmd_cluster(
             &config,
             project_root.as_deref(),
@@ -212,6 +218,7 @@ fn main() -> Result<()> {
             &control_tcp,
             with_agents,
             host_caps.as_deref(),
+            pin_cores.as_deref(),
         ),
         Commands::Validate { config, project_root } =>
             cmd_validate(&config, project_root.as_deref()),
@@ -808,7 +815,115 @@ fn cmd_run(
         &log_dir_abs,
         source_opt,
         live_ui,
+        None,
     )
+}
+
+fn expand_cpu_list(list: &str) -> Result<Vec<usize>> {
+    let mut cpus = Vec::new();
+    for part in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((a, b)) = part.split_once('-') {
+            let start: usize = a.trim().parse().with_context(|| format!("bad CPU id {a:?}"))?;
+            let end: usize = b.trim().parse().with_context(|| format!("bad CPU id {b:?}"))?;
+            if end < start {
+                bail!("invalid CPU range {part:?}");
+            }
+            cpus.extend(start..=end);
+        } else {
+            cpus.push(part.parse().with_context(|| format!("bad CPU id {part:?}"))?);
+        }
+    }
+    if cpus.is_empty() {
+        bail!("empty CPU list {list:?}");
+    }
+    Ok(cpus)
+}
+
+/// Resolve `numa<N>` (physical cores on Linux NUMA node `N`, excluding SMT siblings
+/// when topology files are readable) or an explicit `cores[@mem_node]` spec.
+fn resolve_single_pin_spec(raw: &str) -> Result<build::PinSpec> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("numa:")
+        .or_else(|| trimmed.strip_prefix("numa"))
+    {
+        let node: u32 = rest
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid NUMA node in {trimmed:?}"))?;
+        let cpulist_path = format!("/sys/devices/system/node/node{node}/cpulist");
+        if let Ok(cpulist) = std::fs::read_to_string(&cpulist_path) {
+            let all_cpus = expand_cpu_list(cpulist.trim())?;
+            let mut phys = Vec::new();
+            for &cpu in &all_cpus {
+                let sib_path = format!(
+                    "/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
+                );
+                if let Ok(sib_txt) = std::fs::read_to_string(&sib_path) {
+                    if let Ok(sibs) = expand_cpu_list(sib_txt.trim()) {
+                        if sibs.first().copied() == Some(cpu) {
+                            phys.push(cpu);
+                        }
+                        continue;
+                    }
+                }
+                phys.push(cpu);
+            }
+            let chosen = if phys.is_empty() { all_cpus } else { phys };
+            let cores = chosen
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            return Ok(build::PinSpec {
+                cores,
+                mem_node: Some(node),
+            });
+        }
+        if cfg!(target_os = "linux") {
+            bail!("could not read {cpulist_path} for {trimmed:?}");
+        }
+        return Ok(build::PinSpec {
+            cores: format!("numa{node}"),
+            mem_node: Some(node),
+        });
+    }
+
+    let (cores_part, mem_node) = match trimmed.split_once('@') {
+        Some((c, m)) => {
+            let m_clean = m.trim().trim_start_matches("numa").trim_start_matches(':');
+            let node: u32 = m_clean
+                .parse()
+                .with_context(|| format!("invalid @numa node in {trimmed:?}"))?;
+            (c.trim(), Some(node))
+        }
+        None => (trimmed, None),
+    };
+    let _ = expand_cpu_list(cores_part)?;
+    Ok(build::PinSpec {
+        cores: cores_part.to_owned(),
+        mem_node,
+    })
+}
+
+fn parse_pin_cores_map(raw: Option<&str>) -> Result<std::collections::HashMap<String, build::PinSpec>> {
+    let mut map = std::collections::HashMap::new();
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(map);
+    };
+    for entry in text.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((host, spec_s)) = entry.split_once('=') else {
+            bail!(
+                "invalid --pin-cores entry {entry:?}; expected `host=cores[@numa]` separated by `;`"
+            );
+        };
+        let host = host.trim();
+        if host.is_empty() {
+            bail!("empty host name in --pin-cores entry {entry:?}");
+        }
+        map.insert(host.to_owned(), resolve_single_pin_spec(spec_s)?);
+    }
+    Ok(map)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -826,7 +941,9 @@ fn cmd_cluster(
     control_tcp: &str,
     with_agents: bool,
     host_caps: Option<&str>,
+    pin_cores_raw: Option<&str>,
 ) -> Result<()> {
+    let pin_map = parse_pin_cores_map(pin_cores_raw)?;
     if aot && jit {
         anyhow::bail!("--aot and --jit are mutually exclusive");
     }
@@ -949,7 +1066,14 @@ fn cmd_cluster(
         let w_log = std::fs::File::create(w_dir.join("worker.log"))?;
         let w_log_err = w_log.try_clone()?;
 
-        let mut cmd = std::process::Command::new(&agent);
+        let w_pin = pin_map.get(wh);
+        if let Some(p) = w_pin {
+            println!(
+                "==> Pinning worker {wh} to cores={} mem_node={:?}",
+                p.cores, p.mem_node
+            );
+        }
+        let mut cmd = build::pinned_command(&agent, w_pin);
         cmd.arg(&out.runtime_yaml)
             .arg("--launch-dispatchers=false")
             .arg("--log-dir")
@@ -1011,7 +1135,21 @@ fn cmd_cluster(
             }
             bail!("--with-agents could not find {}", dual_script.display());
         }
-        let mut acmd = std::process::Command::new("python3");
+        let agents_pin = pin_map.get("agents");
+        if let Some(p) = agents_pin {
+            println!(
+                "==> Pinning external Logical + Physical Agents to cores={} mem_node={:?}",
+                p.cores, p.mem_node
+            );
+        }
+        let python_path = std::env::var_os("PATH")
+            .and_then(|paths| {
+                std::env::split_paths(&paths)
+                    .map(|d| d.join("python3"))
+                    .find(|p| p.is_file())
+            })
+            .unwrap_or_else(|| PathBuf::from("python3"));
+        let mut acmd = build::pinned_command(&python_path, agents_pin);
         acmd.arg(&dual_script)
             .arg("--run-dir")
             .arg(&run_dir)
@@ -1056,6 +1194,13 @@ fn cmd_cluster(
         }
     };
 
+    let coord_pin = pin_map.get(&coord_host);
+    if let Some(p) = coord_pin {
+        println!(
+            "==> Pinning coordinator {coord_host} to cores={} mem_node={:?}",
+            p.cores, p.mem_node
+        );
+    }
     let run_res = run_supervised(
         &agent,
         &out.runtime_yaml,
@@ -1063,6 +1208,7 @@ fn cmd_cluster(
         &run_dir,
         source_opt,
         live_ui,
+        coord_pin,
     );
 
     if let Some(mut ac) = dual_agents_child {
@@ -1203,6 +1349,7 @@ fn run_supervised(
     log_dir:      &Path,
     source:       Option<(&config::SourceSpec, &Path)>,
     live_ui:      bool,
+    coord_pin:    Option<&build::PinSpec>,
 ) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -1235,13 +1382,14 @@ fn run_supervised(
         println!("    run-log:    {}", run_log_path.display());
     }
 
-    let mut agent_child = build::spawn_agent(
+    let mut agent_child = build::spawn_agent_pinned(
         agent,
         runtime_yaml,
         Some(dispatcher),
         log_dir,
         &ready_path,
         run_log_file.as_ref(),
+        coord_pin,
     )?;
     let agent_pid = agent_child.id();
     let mut process_group_guard = RunProcessGroupGuard::new(agent_pid);
