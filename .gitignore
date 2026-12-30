@@ -14,7 +14,6 @@ examples/fuse-split-reverse/data/
 **/*.rs.bk
 # Logs and runtime output
 logs/
-bench/
 log_poster/
 examples/*/logs/
 **/*.jsonl
