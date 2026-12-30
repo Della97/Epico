@@ -49,3 +49,5 @@ publications/
 # Local agent skills
 /skills/
 examples/fuse-split-budget/data*/
+examples/fuse-split-reverse/data_feasibility/
+epico-optimizer/mmo/campaigns/

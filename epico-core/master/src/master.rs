@@ -16,6 +16,7 @@ use epico_logger::Logger;
 use epico_logger::{error, info, warn};
 
 mod autoscaler;
+mod cluster;
 mod config;
 mod control;
 mod controller;
@@ -29,6 +30,7 @@ mod inproc;
 mod morph;
 mod scaling;
 mod spsc;
+mod state;
 mod supervisor;
 mod telemetry;
 pub mod typed;
@@ -45,7 +47,8 @@ pub use epico_wire as wire;
 use crate::config::{stage_owned_by, Config};
 use epico_engine::spec::default_wasm_path;
 use crate::inproc::Edge;
-use crate::spsc::{SpscMesh, EdgeInSrc, EdgeOutSrc};
+use crate::spsc::{SpscMesh, EdgeInSrc, EdgeOut, EdgeOutSrc};
+use crate::state::ShardedEdge;
 use crate::telemetry::{collector::CollectorStats, summary::build_summary, RunTelemetry};
 
 const TASK_STARTING: u8 = 0;
@@ -89,6 +92,42 @@ struct OwnedSourceTask {
     /// Socket ingress is a service and must remain live until shutdown. A
     /// finite native/generated source is allowed to finish after emitting EOS.
     must_stay_live: bool,
+}
+
+/// Determine whether `stage_name`'s input edge must be key-partitioned
+/// (`ShardedEdge`). True when:
+///   1. `stage_name` itself is stateful, OR
+///   2. `stage_name` is the first half `a` of a declared `fusible: [a, b]`
+///      pair where `b` is stateful (so fusing `a -> b` reuses `a`'s input edge), OR
+///   3. `stage_name` is the second half `b` of a declared `fusible: [a, b]`
+///      pair where `a` is stateful (so `a -> b` supports zero-STW fluid per-shard
+///      cutover and preserves per-key FIFO downstream of `a`).
+fn required_input_sharding<'a>(
+    config: &'a Config,
+    stage_name: &str,
+) -> Option<&'a epico_engine::spec::StageStateSpec> {
+    if let Some(st) = config.pipeline.iter().find(|s| s.name == stage_name) {
+        if let Some(spec) = st.state.as_ref() {
+            return Some(spec);
+        }
+    }
+    for (a, b) in config.fusible_pairs() {
+        if a == stage_name {
+            if let Some(st_b) = config.pipeline.iter().find(|s| s.name == b) {
+                if let Some(spec) = st_b.state.as_ref() {
+                    return Some(spec);
+                }
+            }
+        }
+        if b == stage_name {
+            if let Some(st_a) = config.pipeline.iter().find(|s| s.name == a) {
+                if let Some(spec) = st_a.state.as_ref() {
+                    return Some(spec);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn owned_task_exit_is_unexpected(
@@ -325,11 +364,27 @@ pub fn run_agent(
         error!(log, "failed to configure guest execution budgets", err = error);
         std::process::exit(1);
     });
+    if let Some(ref host_override) = overrides.this_host {
+        config.this_host = host_override.clone();
+    }
+    let worker_rpc_bind = std::env::var("EPICO_WORKER_RPC_BIND")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let cluster_workers = std::env::var("EPICO_CLUSTER_WORKERS")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let is_worker_node = worker_rpc_bind.is_some();
+    let is_cluster_mode = is_worker_node || cluster_workers.is_some();
+
     for diagnostic in config.effective_diagnostics() {
         warn!(log, "effective configuration diagnostic", detail = diagnostic);
     }
     validate_pipeline(&config, &log);
-    apply_placement_filter(&mut config, &log);
+    if !is_cluster_mode {
+        apply_placement_filter(&mut config, &log);
+    }
 
     // ── In-process edges + ingress/egress (prototype) ─────────────────────────
     // EPICO_INPROC_EDGES=1 collapses every consecutive stage→stage hop onto a
@@ -344,7 +399,12 @@ pub fn run_agent(
     let source_gen = overrides.source_gen.unwrap_or(false);
     let has_inproc_source_node =
         custom_source.is_some() || config.dataset_source.is_some() || source_gen;
+    let entry_requires_sharding = config
+        .sources()
+        .first()
+        .is_some_and(|s| required_input_sharding(&config, &s.name).is_some());
     let inproc_ingress = has_inproc_source_node
+        || entry_requires_sharding
         || overrides.inproc_ingress.unwrap_or(false)
         || matches!(config.ingress_mode.as_str(), "inprocess" | "inproc");
     let inproc_edges = inproc_ingress
@@ -367,9 +427,50 @@ pub fn run_agent(
     let edge_cap = overrides.edge_cap.unwrap_or(config.edge_cap);
     // Transport: env var overrides config; config drives the default.
     // "" / "zmq" / anything unknown → MPMC (crossbeam ring) for backward compat.
-    let edge_impl = overrides.edge_impl.clone().unwrap_or_else(|| config.edge_impl.clone());
+    // In multi-host cluster mode, intra-node stages always use dynamic MPMC
+    // rings (or ShardedEdge for stateful stages) so stages and ingress pumps
+    // can attach/detach dynamically on any host without fixed SPSC boot columns.
+    let edge_impl = if is_cluster_mode {
+        "mpmc".to_owned()
+    } else {
+        overrides
+            .edge_impl
+            .clone()
+            .unwrap_or_else(|| config.edge_impl.clone())
+    };
     let spsc_ring_cap = overrides.spsc_ring_cap.unwrap_or(config.spsc_ring_cap);
-    if inproc_edges {
+    let inproc_ingress = is_cluster_mode || inproc_ingress;
+    let inproc_edges = is_cluster_mode || inproc_edges;
+    if is_cluster_mode {
+        // Every stage gets a ready local input queue (`Ring` or `Sharded`) so
+        // any stage can be hosted or moved onto this node at runtime; actual
+        // stage-to-stage routes (`LocalStage` vs `Zmq`) are wired dynamically.
+        for stage in config.pipeline.iter() {
+            if let Some(state_spec) = required_input_sharding(&config, &stage.name) {
+                let shard_cap = (edge_cap / state_spec.shards.max(1)).max(256);
+                let sharded = ShardedEdge::new(
+                    state_spec.key_field.clone(),
+                    state_spec.shards,
+                    shard_cap,
+                );
+                input_edges.insert(stage.name.clone(), EdgeInSrc::Sharded(sharded));
+            } else {
+                input_edges.insert(stage.name.clone(), EdgeInSrc::Ring(Edge::new(edge_cap)));
+            }
+            let bare = stage.name.strip_prefix("fn-").unwrap_or(&stage.name);
+            skip_dispatchers.insert(format!("dispatch-{}", bare));
+        }
+        if !is_worker_node {
+            if let Some(first) = config.sources().first().map(|s| s.name.clone()) {
+                ingress_source_edge = match input_edges.get(&first) {
+                    Some(EdgeInSrc::Ring(e)) => Some(EdgeOutSrc::Ring(e.clone())),
+                    Some(EdgeInSrc::Sharded(se)) => Some(EdgeOutSrc::Sharded(se.clone())),
+                    _ => None,
+                };
+            }
+            egress_sink_edge = Some(Edge::new(edge_cap));
+        }
+    } else if inproc_edges {
         // One input queue per CONSUMER stage, shared by every upstream stage
         // that feeds it (M1 design D1) — that is what makes fan-in native:
         // the mpmc ring is already multi-producer, and the spsc mesh gives
@@ -386,7 +487,24 @@ pub fn run_agent(
                 .collect();
             if pred_stages.is_empty() { continue; }
 
-            if edge_impl == "spsc" {
+            if let Some(state_spec) = required_input_sharding(&config, &stage.name) {
+                let shard_cap = (edge_cap / state_spec.shards.max(1)).max(256);
+                let sharded = ShardedEdge::new(
+                    state_spec.key_field.clone(),
+                    state_spec.shards,
+                    shard_cap,
+                );
+                for p in &pred_stages {
+                    output_edges.entry(p.name.clone()).or_default()
+                        .push(EdgeOutSrc::Sharded(sharded.clone()));
+                    info!(log, "in-process edge (sharded)",
+                          from = p.name, to = stage.name,
+                          key_field = state_spec.key_field.as_str(),
+                          shards = state_spec.shards,
+                          shard_cap = shard_cap);
+                }
+                input_edges.insert(stage.name.clone(), EdgeInSrc::Sharded(sharded));
+            } else if edge_impl == "spsc" {
                 // Global producer index space: upstream u owns
                 // [base(u), base(u) + width(u)).
                 //
@@ -432,13 +550,30 @@ pub fn run_agent(
             skip_dispatchers.insert(format!("dispatch-{}", bare));
         }
     }
-    if inproc_ingress {
+    if !is_cluster_mode && inproc_ingress {
         // Source → entry stage: replace the ingress dispatcher with a single
         // PULL pump feeding the entry stage's Edge. Skip that dispatcher.
         // M1 supports exactly one source stage (in-degree 0).
         let source_name = config.sources().first().map(|s| s.name.clone());
         if let Some(first) = source_name {
-            if has_inproc_source_node && edge_impl == "spsc" {
+            if let Some(state_spec) = required_input_sharding(&config, &first) {
+                let shard_cap = (edge_cap / state_spec.shards.max(1)).max(256);
+                let sharded = ShardedEdge::new(
+                    state_spec.key_field.clone(),
+                    state_spec.shards,
+                    shard_cap,
+                );
+                input_edges.insert(first.clone(), EdgeInSrc::Sharded(sharded.clone()));
+                ingress_source_edge = Some(EdgeOutSrc::Sharded(sharded));
+                info!(
+                    log,
+                    "in-process ingress (sharded)",
+                    to = first,
+                    key_field = state_spec.key_field.as_str(),
+                    shards = state_spec.shards,
+                    shard_cap = shard_cap
+                );
+            } else if has_inproc_source_node && edge_impl == "spsc" {
                 let n_prod = source_threads_cfg.max(1);
                 let n_cons = config.max_consumers(&first).max(1);
                 let mesh = Arc::new(SpscMesh::new(n_prod, n_cons, spsc_ring_cap));
@@ -627,7 +762,7 @@ pub fn run_agent(
     let col_running   = Arc::new(AtomicBool::new(true));
     let col_running2  = col_running.clone();
     let col_log       = log.with_component("master/collector");
-    let col_egress    = egress_sink_edge;
+    let col_egress    = egress_sink_edge.clone();
     let col_timings   = timings.clone();
     let col_live      = live_stats.clone();
     let terminal_complete = Arc::new(AtomicBool::new(false));
@@ -655,26 +790,36 @@ pub fn run_agent(
         state
     });
 
-    let collector_startup = Arc::new(AtomicU8::new(TASK_STARTING));
+    // Worker nodes do not run the terminal collector or source tasks; only the
+    // Coordinator (or single-host agent) runs them.
+    let collector_startup = Arc::new(AtomicU8::new(if is_worker_node {
+        TASK_READY
+    } else {
+        TASK_STARTING
+    }));
     let col_startup = collector_startup.clone();
-    let collector_handle = std::thread::spawn(move || {
-        let mut startup = OwnedTaskStartupGuard::new(col_startup);
-        run_collector(
-            &collector_uri,
-            col_telemetry,
-            col_running2,
-            col_log,
-            test_start,
-            test_start_instant,
-            col_egress,
-            custom_sink,
-            col_timings,
-            col_live,
-            terminal_stages,
-            col_terminal_complete,
-            &mut startup,
-        );
-    });
+    let collector_handle = if is_worker_node {
+        None
+    } else {
+        Some(std::thread::spawn(move || {
+            let mut startup = OwnedTaskStartupGuard::new(col_startup);
+            run_collector(
+                &collector_uri,
+                col_telemetry,
+                col_running2,
+                col_log,
+                test_start,
+                test_start_instant,
+                col_egress,
+                custom_sink,
+                col_timings,
+                col_live,
+                terminal_stages,
+                col_terminal_complete,
+                &mut startup,
+            );
+        }))
+    };
 
     // ── Source (in-process ingress) ───────────────────────────────────────────
     // EPICO_SOURCE_GEN=1: the source generates events in-process (no socket, no
@@ -683,6 +828,7 @@ pub fn run_agent(
     // no credits — the Edge capacity is the flow control.
     let pipeline_ready_gate = Arc::new(AtomicBool::new(false));
     let mut source_tasks: Vec<OwnedSourceTask> = Vec::new();
+    if !is_worker_node {
     if let Some(edge_src) = ingress_source_edge {
         let src_log = log.with_component("master/source");
         // Fan the source out across K threads on the ingress edge. One thread
@@ -769,8 +915,13 @@ pub fn run_agent(
                 must_stay_live: false,
             });
         } else {
-            let EdgeOutSrc::Ring(edge) = edge_src else {
-                unreachable!("socket ingress always allocates an MPMC ring");
+            let edge = match edge_src.try_for_replica(0, 0) {
+                Ok(Some(tx)) => tx,
+                Ok(None) => unreachable!("socket ingress edge must exist"),
+                Err(e) => {
+                    error!(log, "socket ingress edge ownership failed", err = e);
+                    std::process::exit(1);
+                }
             };
             let ingress_uri = config.dispatchers.iter()
                 .find_map(|d| d.push_uri.clone())
@@ -797,6 +948,7 @@ pub fn run_agent(
         }
     } else if custom_source.is_some() || config.dataset_source.is_some() {
         warn!(log, "in-process source ignored: no in-process ingress edge");
+    }
     }
 
     // ── Resource sampler thread ───────────────────────────────────────────────
@@ -838,7 +990,7 @@ pub fn run_agent(
     // leaves every subsequent PUSH socket creation in the process at its
     // steady-state cost (~25 µs).
     // Only warm libzmq if this run actually has any ZMQ edge or socket ingress.
-    let any_zmq = !inproc_ingress || !inproc_edges;
+    let any_zmq = is_cluster_mode || !inproc_ingress || !inproc_edges;
     if any_zmq {
         let warm_ctx = zmq::Context::new();
         let _warm_push = warm_ctx
@@ -894,6 +1046,7 @@ pub fn run_agent(
         stage_names.push(crate::config::fused_stage_name(a, b));
     }
 
+    let state_mgr = Arc::new(state::StateManager::from_pipeline(&config.pipeline));
     let deployer = Arc::new(morph::Deployer::new(
         engine.clone(),
         engine_settings.clone(),
@@ -907,34 +1060,97 @@ pub fn run_agent(
         templates.clone(),
         timings.clone(),
         physical_transfers.clone(),
+        state_mgr,
         morph::DEFAULT_TRANSITION_TIMEOUT,
     ));
 
-    for stage in config.pipeline.iter() {
-        let dep = templates.get(&stage.name).cloned().expect("template per stage");
-        // 0: no warm-up floor at boot — `min_replicas` and the queue-depth
-        // signal drive the initial ramp exactly as they always have.
-        let _ = deployer.spawn_stage(dep, 0);
+    if let Some(ref eg) = egress_sink_edge {
+        deployer.set_local_egress(eg.clone());
+    }
+
+    // ── Worker Node Mode: serve Coordinator RPCs and return cleanly ───────────
+    if let Some(ref bind_addr) = worker_rpc_bind {
+        if let Err(reason) = cluster::run_worker_rpc_server(
+            deployer.clone(),
+            bind_addr,
+            &log.run_dir,
+            args.ready_file.as_deref(),
+            log.with_component("master/worker-rpc"),
+        ) {
+            error!(log, "worker RPC server failed", reason = reason.as_str());
+            crate::telemetry::fail_run(&telemetry, "worker_rpc", "startup", reason);
+        }
+        info!(log, "worker node shutting down", host = config.this_host.as_str());
+        for h in bg_handles {
+            let _ = h.join();
+        }
+        let _ = deployer.shutdown_all(Duration::from_secs(5));
+        col_running.store(false, Ordering::Relaxed);
+        if let Some(mut sampler) = resource_sampler {
+            let _ = sampler.shutdown();
+        }
+        supervisor::kill_children(&log);
+        return;
+    }
+
+    let mut cluster_boot_ok = true;
+    if let Some(ref workers_spec) = cluster_workers {
+        let eg = egress_sink_edge
+            .clone()
+            .expect("cluster coordinator has egress_sink_edge");
+        let entry_in = config
+            .sources()
+            .first()
+            .and_then(|s| input_edges.get(&s.name).cloned());
+        match cluster::ClusterCoordinator::bootstrap(
+            &deployer,
+            workers_spec,
+            eg,
+            entry_in,
+            log.with_component("master/cluster"),
+        ) {
+            Ok(coord) => {
+                deployer.set_cluster(coord);
+            }
+            Err(reason) => {
+                error!(log, "cluster bootstrap failed", reason = reason.as_str());
+                crate::telemetry::fail_run(&telemetry, "cluster", "startup.bootstrap", reason);
+                cluster_boot_ok = false;
+            }
+        }
+    } else {
+        for stage in config.pipeline.iter() {
+            let dep = templates.get(&stage.name).cloned().expect("template per stage");
+            // 0: no warm-up floor at boot — `min_replicas` and the queue-depth
+            // signal drive the initial ramp exactly as they always have.
+            let _ = deployer.spawn_stage(dep, 0);
+        }
     }
 
     let startup_timeout = Duration::from_secs(30);
-    let startup_ready = match wait_owned_task_readiness(
-        "collector",
-        &collector_startup,
-        &collector_handle,
-        startup_timeout,
-    ) {
-        Ok(()) => true,
-        Err(reason) => {
-            error!(log, "collector readiness failed", reason = reason.as_str());
-            crate::telemetry::fail_run(
-                &telemetry,
-                "collector",
-                "startup.readiness",
-                reason,
-            );
-            false
+    let startup_ready = if !cluster_boot_ok {
+        false
+    } else if let Some(ref col_h) = collector_handle {
+        match wait_owned_task_readiness(
+            "collector",
+            &collector_startup,
+            col_h,
+            startup_timeout,
+        ) {
+            Ok(()) => true,
+            Err(reason) => {
+                error!(log, "collector readiness failed", reason = reason.as_str());
+                crate::telemetry::fail_run(
+                    &telemetry,
+                    "collector",
+                    "startup.readiness",
+                    reason,
+                );
+                false
+            }
         }
+    } else {
+        true
     };
     let startup_ready = if startup_ready {
     match deployer.wait_initial_readiness(startup_timeout) {
@@ -1109,9 +1325,10 @@ pub fn run_agent(
             );
             break;
         }
+        if let Some(ref col_h) = collector_handle {
         if owned_task_exit_is_unexpected(
             collector_startup.load(Ordering::Acquire),
-            collector_handle.is_finished(),
+            col_h.is_finished(),
             true,
             false,
         ) {
@@ -1123,6 +1340,7 @@ pub fn run_agent(
                 "collector task exited unexpectedly",
             );
             break;
+        }
         }
         if !morph_in_flight.load(Ordering::Relaxed) && deployer.all_stages_finished() {
             error!(log, "all autoscaler threads exited unexpectedly");
@@ -1160,6 +1378,10 @@ pub fn run_agent(
     }
     let _ = actuator_handle.join();
 
+    if let Some(coord) = deployer.cluster() {
+        coord.shutdown();
+    }
+
     let stages_joined = deployer.shutdown_all(Duration::from_secs(5));
     if !stages_joined {
         crate::telemetry::fail_run(
@@ -1193,11 +1415,16 @@ pub fn run_agent(
     // the shared telemetry once, on exit — the summary must not be built
     // before that merge. Join is bounded: with col_running now false the
     // collector exits within one recv timeout (200 ms).
-    let collector_joined = collector_handle.join().is_ok();
-    if !collector_joined {
-        error!(log, "collector thread panicked; summary will be incomplete");
-        crate::telemetry::fail_run(&telemetry, "collector", "join", "collector thread panicked");
-    }
+    let collector_joined = if let Some(col_h) = collector_handle {
+        let joined = col_h.join().is_ok();
+        if !joined {
+            error!(log, "collector thread panicked; summary will be incomplete");
+            crate::telemetry::fail_run(&telemetry, "collector", "join", "collector thread panicked");
+        }
+        joined
+    } else {
+        true
+    };
 
     // ── Build and write summary ───────────────────────────────────────────────
     let test_end = std::time::SystemTime::now()
@@ -1769,7 +1996,7 @@ fn source_frame_is_data(bytes: &[u8]) -> bool {
 /// the producer. On one host this is the only socket left in the data path.
 fn run_source(
     ingress_uri: String,
-    out_edge: Edge,
+    out_edge: EdgeOut,
     telemetry: Arc<Mutex<RunTelemetry>>,
     log: Logger,
     startup: &mut OwnedTaskStartupGuard,

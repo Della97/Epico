@@ -4,7 +4,7 @@
 //! observes torn `min > max` pairs across concurrent updates.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -18,14 +18,14 @@ pub(crate) struct ScalingParams {
     ceiling: Option<usize>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub(crate) struct ScalingSnapshot {
     pub min: usize,
     pub max: usize,
     pub queue_up: f64,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(crate) struct ScalingUpdate {
     pub min: Option<usize>,
     pub max: Option<usize>,
@@ -34,18 +34,29 @@ pub(crate) struct ScalingUpdate {
 
 impl ScalingParams {
     pub(crate) fn from_slo(slo: &StageSlo, ceiling: Option<usize>) -> Self {
-        Self {
-            state: Mutex::new(ScalingSnapshot {
+        Self::from_snapshot(
+            ScalingSnapshot {
                 min: slo.min_replicas,
                 max: slo.max_replicas,
                 queue_up: slo.queue_up.unwrap_or(50.0),
-            }),
+            },
+            ceiling,
+        )
+    }
+
+    pub(crate) fn from_snapshot(snap: ScalingSnapshot, ceiling: Option<usize>) -> Self {
+        Self {
+            state: Mutex::new(snap),
             ceiling,
         }
     }
 
     pub(crate) fn snapshot(&self) -> ScalingSnapshot {
         *self.state.lock().expect("scaling params poisoned")
+    }
+
+    pub(crate) fn ceiling(&self) -> Option<usize> {
+        self.ceiling
     }
 
     fn validate(cur: ScalingSnapshot, ceiling: Option<usize>, u: &ScalingUpdate) -> Result<ScalingSnapshot, String> {
@@ -105,6 +116,19 @@ impl ScalingTable {
         params
     }
 
+    pub(crate) fn set_snapshot(
+        &self,
+        stage_name: &str,
+        snap: ScalingSnapshot,
+        ceiling: Option<usize>,
+    ) -> Arc<ScalingParams> {
+        let mut guard = self.by_stage.lock().expect("scaling table poisoned");
+        let keep_ceiling = ceiling.or_else(|| guard.get(stage_name).and_then(|p| p.ceiling()));
+        let params = Arc::new(ScalingParams::from_snapshot(snap, keep_ceiling));
+        guard.insert(stage_name.to_owned(), params.clone());
+        params
+    }
+
     pub(crate) fn get(&self, stage: &str) -> Option<Arc<ScalingParams>> {
         self.by_stage
             .lock()
@@ -118,6 +142,35 @@ impl ScalingTable {
 ///
 /// When `limit` is `None`, acquisition always succeeds so legacy configs without
 /// `intents.budget.max_instances` behave identically to before.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcquireKind {
+    /// 0 -> 1 cold start (bypasses cold-stage reservation and morph freeze).
+    ColdStart,
+    /// Startup or morph-replacement floor (`current < min.max(warmup_target)`).
+    /// Allowed during a morph so replacement stages can reclaim the slots
+    /// released by the retiring stage(s).
+    Floor,
+    /// Normal horizontal scale-up above floor. Deferred while a morph is in
+    /// flight so unrelated stages cannot poach slots freed during teardown.
+    ScaleUp,
+    /// Temporary overlap during a zero-STW fluid cutover (pre-warming
+    /// replacement workers while retiring workers finish their final shard wave;
+    /// bounded by engine pool capacity and immediately reclaimed on retirement).
+    FluidCutover,
+}
+
+/// RAII guard that pauses unrelated `ScaleUp` acquisitions while a topology
+/// morph is retiring old stages and booting their replacements.
+pub(crate) struct MorphBudgetGuard<'a> {
+    budget: &'a ReplicaBudget,
+}
+
+impl Drop for MorphBudgetGuard<'_> {
+    fn drop(&mut self) {
+        self.budget.morph_in_flight.store(false, Ordering::Release);
+    }
+}
+
 pub(crate) struct ReplicaBudget {
     limit: Option<usize>,
     used: AtomicUsize,
@@ -125,6 +178,8 @@ pub(crate) struct ReplicaBudget {
     cold_stages: AtomicUsize,
     /// Stages currently wanting to scale up but blocked by `limit`.
     starved: AtomicUsize,
+    /// True while a topology morph is retiring/respawning stages.
+    morph_in_flight: AtomicBool,
 }
 
 impl ReplicaBudget {
@@ -134,20 +189,39 @@ impl ReplicaBudget {
             used: AtomicUsize::new(0),
             cold_stages: AtomicUsize::new(0),
             starved: AtomicUsize::new(0),
+            morph_in_flight: AtomicBool::new(false),
         }
     }
 
+    /// Defer normal `ScaleUp` acquisitions while a morph transaction retires
+    /// old stages and boots their replacements.
+    pub(crate) fn pause_scale_ups_for_morph(&self) -> MorphBudgetGuard<'_> {
+        self.morph_in_flight.store(true, Ordering::SeqCst);
+        MorphBudgetGuard { budget: self }
+    }
+
+    pub(crate) fn morph_in_flight(&self) -> bool {
+        self.morph_in_flight.load(Ordering::Acquire)
+    }
+
     /// Try to reserve one replica slot.
-    /// `is_cold_start = true` bypasses the cold-stage reservation so 0 -> 1
+    /// `AcquireKind::ColdStart` bypasses the cold-stage reservation so 0 -> 1
     /// always succeeds while any slot remains in `limit`.
-    pub(crate) fn try_acquire(&self, is_cold_start: bool) -> bool {
+    pub(crate) fn try_acquire(&self, kind: AcquireKind) -> bool {
+        if kind == AcquireKind::FluidCutover {
+            self.used.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
         let Some(limit) = self.limit else {
             self.used.fetch_add(1, Ordering::Relaxed);
             return true;
         };
+        if kind == AcquireKind::ScaleUp && self.morph_in_flight.load(Ordering::Acquire) {
+            return false;
+        }
         let mut cur = self.used.load(Ordering::Acquire);
         loop {
-            let reserve = if is_cold_start {
+            let reserve = if kind == AcquireKind::ColdStart {
                 0
             } else {
                 self.cold_stages.load(Ordering::Acquire)
@@ -197,5 +271,47 @@ impl ReplicaBudget {
 
     pub(crate) fn used(&self) -> usize {
         self.used.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn morph_freeze_blocks_scale_up_but_allows_replacement_floors() {
+        let b = ReplicaBudget::new(Some(4));
+        for _ in 0..4 {
+            assert!(b.try_acquire(AcquireKind::ScaleUp));
+        }
+        assert_eq!(b.used(), 4);
+
+        {
+            let _guard = b.pause_scale_ups_for_morph();
+            assert!(b.morph_in_flight());
+            // Retiring stage releases 2 slots.
+            b.release();
+            b.release();
+            // Unrelated stage must not steal freed slots via ScaleUp.
+            assert!(!b.try_acquire(AcquireKind::ScaleUp));
+            // Replacement stage(s) reclaim them via ColdStart + Floor.
+            b.inc_cold();
+            assert!(b.try_acquire(AcquireKind::ColdStart));
+            b.dec_cold();
+            assert!(b.try_acquire(AcquireKind::Floor));
+            assert_eq!(b.used(), 4);
+        }
+
+        assert!(!b.morph_in_flight());
+        b.release();
+        assert!(b.try_acquire(AcquireKind::ScaleUp));
+    }
+
+    #[test]
+    fn unbounded_budget_unaffected_by_morph_freeze() {
+        let b = ReplicaBudget::new(None);
+        let _guard = b.pause_scale_ups_for_morph();
+        assert!(b.try_acquire(AcquireKind::ScaleUp));
+        assert_eq!(b.used(), 1);
     }
 }

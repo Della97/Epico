@@ -17,6 +17,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 
 use crate::inproc::{Backoff, Edge};
+use crate::state::{ShardedEdge, ShardedRx, ShardedTx};
 
 const EMPTY: u8 = 0;
 const FULL: u8 = 1;
@@ -459,20 +460,41 @@ impl Drop for MeshRx {
 pub enum EdgeIn {
     Ring(Edge),
     Mesh(MeshRx),
+    Sharded(ShardedRx),
 }
 
 impl EdgeIn {
     #[inline]
-    pub fn pop(&self, drain: &AtomicBool, stop: &AtomicBool, drain_to_empty: bool) -> Option<Bytes> {
+    pub fn pop_with_shard(
+        &self,
+        drain: &AtomicBool,
+        stop: &AtomicBool,
+        drain_to_empty: bool,
+    ) -> Option<(Bytes, Option<(usize, u64)>)> {
         match self {
             EdgeIn::Ring(e) => {
                 if stop.load(Ordering::Relaxed) {
                     return None;
                 }
-                e.pop(drain, drain_to_empty)
+                e.pop(drain, drain_to_empty).map(|b| (b, None))
             }
-            EdgeIn::Mesh(m) => m.pop(drain),
+            EdgeIn::Mesh(m) => m.pop(drain).map(|b| (b, None)),
+            EdgeIn::Sharded(s) => s.pop(drain, stop, drain_to_empty),
         }
+    }
+
+    #[inline]
+    pub fn sharded_consumer_id(&self) -> Option<usize> {
+        match self {
+            EdgeIn::Sharded(s) => Some(s.consumer_id()),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[allow(dead_code)]
+    pub fn pop(&self, drain: &AtomicBool, stop: &AtomicBool, drain_to_empty: bool) -> Option<Bytes> {
+        self.pop_with_shard(drain, stop, drain_to_empty).map(|(b, _)| b)
     }
 }
 
@@ -480,6 +502,7 @@ impl EdgeIn {
 pub enum EdgeOut {
     Ring(Edge),
     Mesh(MeshTx),
+    Sharded(ShardedTx),
 }
 
 impl EdgeOut {
@@ -487,6 +510,7 @@ impl EdgeOut {
         match self {
             EdgeOut::Ring(_) => "mpmc",
             EdgeOut::Mesh(_) => "spsc",
+            EdgeOut::Sharded(_) => "sharded",
         }
     }
 
@@ -495,6 +519,7 @@ impl EdgeOut {
         match self {
             EdgeOut::Ring(e) => e.try_push(bytes),
             EdgeOut::Mesh(m) => m.try_push(bytes),
+            EdgeOut::Sharded(s) => s.try_push(bytes),
         }
     }
 
@@ -503,6 +528,7 @@ impl EdgeOut {
         match self {
             EdgeOut::Ring(e) => e.push(bytes, drain),
             EdgeOut::Mesh(m) => m.push(bytes, drain),
+            EdgeOut::Sharded(s) => s.push(bytes, drain),
         }
     }
 }
@@ -512,6 +538,7 @@ pub enum EdgeInSrc {
     None,
     Ring(Edge),
     Mesh(Arc<SpscMesh>),
+    Sharded(Arc<ShardedEdge>),
 }
 
 impl EdgeInSrc {
@@ -526,6 +553,7 @@ impl EdgeInSrc {
             EdgeInSrc::Mesh(m) => MeshRx::try_new(m.clone(), r, generation)
                 .map(EdgeIn::Mesh)
                 .map(Some),
+            EdgeInSrc::Sharded(se) => Ok(Some(EdgeIn::Sharded(se.consumer()))),
         }
     }
 
@@ -534,6 +562,7 @@ impl EdgeInSrc {
             EdgeInSrc::None => 0,
             EdgeInSrc::Ring(e) => e.len(),
             EdgeInSrc::Mesh(m) => m.len(),
+            EdgeInSrc::Sharded(se) => se.len(),
         }
     }
 
@@ -544,15 +573,34 @@ impl EdgeInSrc {
 
 #[derive(Clone)]
 pub enum EdgeOutSrc {
+    None,
     Ring(Edge),
     Mesh { mesh: Arc<SpscMesh>, base: usize },
+    Sharded(Arc<ShardedEdge>),
 }
 
+/// High-water mark for MPMC ring backpressure (75% full). Using exact
+/// `len >= capacity` flickers to `false` whenever a downstream worker pops a
+/// single item, breaking sustained backpressure detection and budget yields.
+const RING_BACKPRESSURE_NUM: usize = 3;
+const RING_BACKPRESSURE_DEN: usize = 4;
+
 impl EdgeOutSrc {
+    pub fn is_some(&self) -> bool {
+        !matches!(self, EdgeOutSrc::None)
+    }
+
     pub fn is_backpressured(&self) -> bool {
         match self {
-            EdgeOutSrc::Ring(edge) => edge.len() >= edge.capacity(),
+            EdgeOutSrc::None => false,
+            EdgeOutSrc::Ring(edge) => {
+                let cap = edge.capacity();
+                cap > 0
+                    && edge.len().saturating_mul(RING_BACKPRESSURE_DEN)
+                        >= cap.saturating_mul(RING_BACKPRESSURE_NUM)
+            }
             EdgeOutSrc::Mesh { mesh, .. } => mesh.has_blocked_producer(),
+            EdgeOutSrc::Sharded(se) => se.is_backpressured(),
         }
     }
 
@@ -562,12 +610,35 @@ impl EdgeOutSrc {
         generation: u64,
     ) -> Result<Option<EdgeOut>, OwnershipError> {
         match self {
+            EdgeOutSrc::None => Ok(None),
             EdgeOutSrc::Ring(e) => Ok(Some(EdgeOut::Ring(e.clone()))),
             EdgeOutSrc::Mesh { mesh, base } => {
                 MeshTx::try_new(mesh.clone(), base + r, generation)
                     .map(EdgeOut::Mesh)
                     .map(Some)
             }
+            EdgeOutSrc::Sharded(se) => Ok(Some(EdgeOut::Sharded(se.producer()))),
         }
+    }
+}
+
+#[cfg(test)]
+mod backpressure_tests {
+    use super::*;
+
+    #[test]
+    fn ring_backpressure_triggers_at_75_percent_high_water() {
+        let edge = Edge::new(8);
+        let src = EdgeOutSrc::Ring(edge.clone());
+        for i in 0..5 {
+            edge.try_push(Bytes::from_static(b"x")).unwrap();
+            assert!(!src.is_backpressured(), "len={} should not be backpressured", i + 1);
+        }
+        // 6 / 8 = 75% -> backpressured even when not strictly 8/8 full.
+        edge.try_push(Bytes::from_static(b"x")).unwrap();
+        assert!(src.is_backpressured());
+        edge.try_push(Bytes::from_static(b"x")).unwrap();
+        edge.try_push(Bytes::from_static(b"x")).unwrap();
+        assert!(src.is_backpressured());
     }
 }

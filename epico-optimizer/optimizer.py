@@ -117,11 +117,31 @@ def print_result(topo: dict[str, Any], res: EntityResult) -> None:
     sys.stdout.flush()
 
 
+def is_split_followup(recent_morphs: deque[dict[str, Any]], action: str) -> bool:
+    """Return True when `action` completes a two-step switch (`split A_B` -> `fuse`
+    on a different pair) rather than reversing or starting a fresh transition."""
+    if not recent_morphs or not action.startswith("fuse "):
+        return False
+    last = recent_morphs[-1]
+    if not last.get("ok"):
+        return False
+    last_action = str(last.get("action") or "")
+    if not last_action.startswith("split "):
+        return False
+    split_name = last_action[6:].strip()
+    parts = action[5:].split(" -> ")
+    if len(parts) != 2:
+        return False
+    fuse_name = f"{parts[0].strip()}_{parts[1].strip()}"
+    return fuse_name != split_name
+
+
 def check_judgment_gates(
     judgments: dict[str, float],
     min_sustained: float,
     max_thrash: float,
     min_policy_aligned: float,
+    split_followup: bool = False,
 ) -> str | None:
     """Return a block reason string if judgment gates reject a morph, else None."""
     if not judgments:
@@ -129,12 +149,13 @@ def check_judgment_gates(
     sustained = judgments.get("is_sustained_shift")
     if sustained is not None and sustained < min_sustained:
         return f"is_sustained_shift={sustained:.2f} < {min_sustained:.2f}"
-    thrash = judgments.get("thrash_risk")
-    if thrash is not None and thrash > max_thrash:
-        return f"thrash_risk={thrash:.2f} > {max_thrash:.2f}"
-    aligned = judgments.get("policy_aligned")
-    if aligned is not None and aligned < min_policy_aligned:
-        return f"policy_aligned={aligned:.2f} < {min_policy_aligned:.2f}"
+    if not split_followup:
+        thrash = judgments.get("thrash_risk")
+        if thrash is not None and thrash > max_thrash:
+            return f"thrash_risk={thrash:.2f} > {max_thrash:.2f}"
+        aligned = judgments.get("policy_aligned")
+        if aligned is not None and aligned < min_policy_aligned:
+            return f"policy_aligned={aligned:.2f} < {min_policy_aligned:.2f}"
     return None
 
 
@@ -226,11 +247,13 @@ def main() -> int:
                         settled = since is None or float(since) >= args.settle_s
                         primary = next((s for s in res.suggestions if s.primary), None)
                         if primary and not in_flight and settled and primary.probability >= args.threshold:
+                            followup = is_split_followup(recent_morphs, primary.action)
                             gate_err = check_judgment_gates(
                                 res.judgments,
                                 args.min_sustained,
                                 args.max_thrash,
                                 args.min_policy_aligned,
+                                split_followup=followup,
                             )
                             if gate_err:
                                 print(f"    -> gated {primary.action}: {gate_err}")

@@ -59,6 +59,18 @@ pub fn default_dataset_pace() -> String {
 pub fn default_dataset_drop_policy() -> String {
     "backpressure".to_string()
 }
+pub fn default_state_shards() -> usize {
+    64
+}
+pub fn default_max_state_keys() -> usize {
+    100_000
+}
+pub fn default_max_state_bytes() -> usize {
+    64 * 1024 * 1024
+}
+pub fn default_max_entry_bytes() -> usize {
+    64 * 1024
+}
 
 /// Canonical physical name for fusing `a -> b`. Shared by CLI codegen,
 /// composition, and runtime morphing.
@@ -105,11 +117,31 @@ pub struct StageSlo {
 // Pipeline stage & fusion metadata
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageStateSpec {
+    /// Event field name used to extract the canonical partition key (e.g. `sensor_id`).
+    pub key_field: String,
+    /// Fixed number of logical virtual shards K (default 64; must satisfy K >= max_replicas).
+    #[serde(default = "default_state_shards")]
+    pub shards: usize,
+    /// Maximum live keys across all shards of this logical stage.
+    #[serde(default = "default_max_state_keys")]
+    pub max_keys: usize,
+    /// Maximum total state bytes across all shards of this logical stage.
+    #[serde(default = "default_max_state_bytes")]
+    pub max_bytes: usize,
+    /// Maximum byte size of a single key's state entry.
+    #[serde(default = "default_max_entry_bytes")]
+    pub max_entry_bytes: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FusedHalf {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wasm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<StageStateSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -136,6 +168,8 @@ pub struct PipelineStage {
     pub fused_from: Vec<FusedHalf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub composed_wasm: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<StageStateSpec>,
 }
 
 impl PipelineStage {
@@ -161,6 +195,18 @@ impl PipelineStage {
 
     pub fn is_fused(&self) -> bool {
         self.fused_from.len() > 1
+    }
+
+    /// Effective partition spec for this physical stage: its own `state` or,
+    /// for a fused stage, the first stateful half's spec (co-partitioned).
+    pub fn effective_state(&self) -> Option<&StageStateSpec> {
+        self.state
+            .as_ref()
+            .or_else(|| self.fused_from.iter().find_map(|h| h.state.as_ref()))
+    }
+
+    pub fn is_stateful(&self) -> bool {
+        self.effective_state().is_some()
     }
 
     /// The logical name of the last half in this physical stage (equals `name`
@@ -319,9 +365,19 @@ pub struct DatasetSourceSpec {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeEndpointSpec {
+    pub name: String,
+    pub host: String,
+    #[serde(default)]
+    pub force_tcp: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeConfig {
     pub pipeline: Vec<PipelineStage>,
     pub dispatchers: Vec<DispatcherConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<NodeEndpointSpec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub edges: Vec<EdgeSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -561,6 +617,28 @@ impl RuntimeConfig {
                     );
                 }
             }
+            if let Some(st) = &stage.state {
+                if st.key_field.trim().is_empty() {
+                    bail!("stage {:?}: state.key_field must not be empty", stage.name);
+                }
+                if st.shards == 0 {
+                    bail!("stage {:?}: state.shards must be greater than zero", stage.name);
+                }
+                if st.shards < stage.slo.max_replicas {
+                    bail!(
+                        "stage {:?}: state.shards ({}) must be >= max_replicas ({})",
+                        stage.name,
+                        st.shards,
+                        stage.slo.max_replicas
+                    );
+                }
+                if st.max_keys == 0 || st.max_bytes == 0 || st.max_entry_bytes == 0 {
+                    bail!(
+                        "stage {:?}: state max_keys, max_bytes, and max_entry_bytes must be > 0",
+                        stage.name
+                    );
+                }
+            }
         }
 
         for edge in &self.edges {
@@ -619,6 +697,9 @@ impl RuntimeConfig {
             "zmq" | "mpmc" | "spsc" => {}
             other => bail!("edge_impl {other:?} is invalid; expected `zmq`, `mpmc`, or `spsc`"),
         }
+        if self.edge_impl == "zmq" && self.pipeline.iter().any(PipelineStage::is_stateful) {
+            bail!("stateful stages are only supported on in-process edges (`spsc` or `mpmc`), not `zmq`");
+        }
         if self.edge_cap == 0 {
             bail!("edge_cap must be greater than zero");
         }
@@ -654,9 +735,37 @@ impl RuntimeConfig {
                 .stage(b)
                 .map(|s| s.slo.max_replicas)
                 .ok_or_else(|| anyhow::anyhow!("fusible entry names unknown stage {b:?}"))?;
-            a_max.checked_add(b_max).ok_or_else(|| {
+            let fused_max = a_max.checked_add(b_max).ok_or_else(|| {
                 anyhow::anyhow!("fused replica ceiling for {a:?} -> {b:?} overflows usize")
             })?;
+            if let (Some(sa), Some(sb)) = (self.stage(a), self.stage(b)) {
+                match (&sa.state, &sb.state) {
+                    (Some(sta), Some(stb)) => {
+                        if sta.key_field != stb.key_field || sta.shards != stb.shards {
+                            bail!(
+                                "fusible {a} -> {b}: stateful halves must share key_field and shards \
+                                 ({}:{} vs {}:{})",
+                                sta.key_field, sta.shards, stb.key_field, stb.shards
+                            );
+                        }
+                        if sta.shards < fused_max {
+                            bail!(
+                                "fusible {a} -> {b}: state.shards ({}) must be >= fused max_replicas ({fused_max})",
+                                sta.shards
+                            );
+                        }
+                    }
+                    (Some(st), None) | (None, Some(st)) => {
+                        if st.shards < fused_max {
+                            bail!(
+                                "fusible {a} -> {b}: state.shards ({}) must be >= fused max_replicas ({fused_max})",
+                                st.shards
+                            );
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
         }
 
         for morph in &self.morphs {
@@ -807,14 +916,16 @@ impl RuntimeConfig {
         if self.in_degree(b) != 1 {
             return Some(format!("in-degree({b}) = {} != 1 (fan-in)", self.in_degree(b)));
         }
-        if sa.placement != sb.placement {
-            return Some(format!(
-                "{a} is placed on {:?} but {b} on {:?}; fusion is intra-process",
-                sa.placement, sb.placement
-            ));
-        }
         if sa.is_fused() || sb.is_fused() {
             return Some(format!("{a} or {b} is already a fused stage"));
+        }
+        if let (Some(sta), Some(stb)) = (&sa.state, &sb.state) {
+            if sta.key_field != stb.key_field || sta.shards != stb.shards {
+                return Some(format!(
+                    "stateful key/shard mismatch ({}:{} vs {}:{}); cannot fuse without repartition",
+                    sta.key_field, sta.shards, stb.key_field, stb.shards
+                ));
+            }
         }
         if !self.fusible_pairs().iter().any(|(x, y)| x == a && y == b) {
             return Some(format!(

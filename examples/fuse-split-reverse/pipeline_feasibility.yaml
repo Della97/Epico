@@ -1,0 +1,96 @@
+# 3-phase feasibility-gap benchmark (SPSC, fixed 32-replica / 32-core budget).
+#
+#   ingest(2) -> maple(8) -> ash(12) -> elm(8) -> sink(2)   [sum(max) = 32]
+#
+# Phase 1 [  0,  50): 50k ev/s,  2% anom -> elm-bound   (unfused ~36k < 50k < ash_elm ~82k)
+# Phase 2 [ 50, 100): 14k ev/s, 80% anom -> maple-bound (unfused ~9.1k < 14k < maple_ash ~22.5k)
+# Phase 3 [100, 130]: 12k ev/s,  2% anom -> off-peak    (replica/cost reclamation)
+#
+# Run without an optimizer for the `Static Unfused (+ autoscaler)` baseline, or
+# attach `epico-optimizer/mmo/runner.py --apply` for the runtime-optimized arms.
+
+package: epico:feasibility@1.0.0
+
+nodes:
+  - name: local
+    host: 127.0.0.1
+    force_tcp: false
+
+types:
+  reading:
+    sensor_id: string
+    value:     f64
+    anomaly:   bool
+
+source:
+  kind: dataset
+  placement: local
+  pace: trace
+  rate: 50000
+  duration: 130
+  drop_policy: drain_trace
+  key_field: sensor_id
+  trace_file: ./data_feasibility/rates.csv
+  payload_file: ./data_feasibility/payloads.csv
+
+stages:
+  - name: ingest
+    placement: local
+    in:  reading
+    out: reading
+    src: ../fuse-split/stages/ingest.rs
+    scaling: { min: 1, max: 2, queue_up: 50, queue_down: 12, cooldown_up_s: 0.05, cooldown_down_s: 5 }
+
+  - name: maple
+    placement: local
+    in:  reading
+    out: reading
+    src: ./stages/maple.rs
+    scaling: { min: 1, max: 8, queue_up: 50, queue_down: 12, cooldown_up_s: 0.05, cooldown_down_s: 5 }
+
+  - name: ash
+    placement: local
+    in:  reading
+    out: reading
+    src: ./stages/ash.rs
+    scaling: { min: 1, max: 12, queue_up: 50, queue_down: 12, cooldown_up_s: 0.05, cooldown_down_s: 5 }
+
+  - name: elm
+    placement: local
+    in:  reading
+    out: reading
+    src: ./stages/elm.rs
+    scaling: { min: 1, max: 8, queue_up: 50, queue_down: 12, cooldown_up_s: 0.05, cooldown_down_s: 5 }
+
+  - name: sink
+    placement: local
+    in:  reading
+    out: reading
+    src: ../fuse-split/stages/sink.rs
+    scaling: { min: 1, max: 2, queue_up: 50, queue_down: 12, cooldown_up_s: 0.05, cooldown_down_s: 5 }
+
+edges:
+  - ingest -> maple
+  - maple -> ash
+  - ash -> elm
+  - elm -> sink
+
+fusible:
+  - maple -> ash
+  - ash -> elm
+
+intents:
+  latency: { p99_ms: 100 }
+  budget:  { max_instances: 32, max_cores: 32 }
+
+deploy:
+  host: localhost
+  this_host: local
+
+  source_format: binary
+  event_format:  binary
+
+  edge_impl: spsc
+  spsc_ring_cap: 512
+
+  resource_sample_interval_ms: 1000

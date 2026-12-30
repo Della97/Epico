@@ -25,6 +25,7 @@ pub struct StageSignature {
     pub wasm_path: String,
     pub input: RecordInfo,
     pub output: RecordInfo,
+    pub is_stateful: bool,
 }
 
 pub fn validate_pipeline_components(
@@ -38,8 +39,13 @@ pub fn validate_pipeline_components(
     let mut signatures = Vec::with_capacity(stages.len());
     for (stage_name, wasm_path) in stages {
         let sig = introspect_component(stage_name, Path::new(wasm_path))?;
+        let fn_name = if sig.is_stateful {
+            "process-stateful"
+        } else {
+            "process-event"
+        };
         report.push(format!(
-            "[{stage_name}] OK: process-event ({} fields in, {} fields out)",
+            "[{stage_name}] OK: {fn_name} ({} fields in, {} fields out)",
             sig.input.fields.len(),
             sig.output.fields.len()
         ));
@@ -77,6 +83,7 @@ pub fn compose_stage_signatures(
             .join(" + "),
         input: first.input.clone(),
         output: last.output.clone(),
+        is_stateful: chain.iter().any(|part| part.is_stateful),
     })
 }
 
@@ -93,8 +100,13 @@ pub fn validate_pipeline_component_chains(
         let mut chain = Vec::with_capacity(halves.len());
         for (logical_name, wasm_path) in halves {
             let signature = introspect_component(logical_name, Path::new(wasm_path))?;
+            let fn_name = if signature.is_stateful {
+                "process-stateful"
+            } else {
+                "process-event"
+            };
             report.push(format!(
-                "[{physical_name}::{logical_name}] OK: process-event ({} fields in, {} fields out)",
+                "[{physical_name}::{logical_name}] OK: {fn_name} ({} fields in, {} fields out)",
                 signature.input.fields.len(),
                 signature.output.fields.len(),
             ));
@@ -191,24 +203,31 @@ pub fn introspect_component_bytes(stage_name: &str, bytes: &[u8]) -> Result<Stag
         format!("[{stage_name}] component does not export epico:pipeline/process")
     })?;
     let instance_ty = &types[instance_id];
-    let process_entity = instance_ty
-        .exports
-        .get("process-event")
-        .with_context(|| format!("[{stage_name}] process interface has no process-event export"))?;
+    let (is_stateful, fn_name, process_entity) =
+        if let Some(ent) = instance_ty.exports.get("process-stateful") {
+            (true, "process-stateful", ent)
+        } else if let Some(ent) = instance_ty.exports.get("process-event") {
+            (false, "process-event", ent)
+        } else {
+            bail!(
+                "[{stage_name}] process interface has neither process-event nor process-stateful export"
+            );
+        };
     let ComponentEntityType::Func(func_id) = *process_entity else {
-        bail!("[{stage_name}] process-event export is not a component function");
+        bail!("[{stage_name}] {fn_name} export is not a component function");
     };
     let func_ty = &types[func_id];
 
-    if func_ty.params.len() != 2 {
+    let expected_params = if is_stateful { 3 } else { 2 };
+    if func_ty.params.len() != expected_params {
         bail!(
-            "[{stage_name}] process-event has {} parameters; expected exactly 2 (event, bench-ctx)",
+            "[{stage_name}] {fn_name} has {} parameters; expected exactly {expected_params}",
             func_ty.params.len()
         );
     }
     if func_ty.results.len() != 1 {
         bail!(
-            "[{stage_name}] process-event has {} results; expected one tuple<event, bench-ctx>",
+            "[{stage_name}] {fn_name} has {} results; expected one result tuple",
             func_ty.results.len()
         );
     }
@@ -216,16 +235,20 @@ pub fn introspect_component_bytes(stage_name: &str, bytes: &[u8]) -> Result<Stag
 
     let input = record_info(&types, stage_name, "parameter 0 (event)", func_ty.params[0].1)?;
     validate_bench_ctx(&types, stage_name, "parameter 1 (bench-ctx)", func_ty.params[1].1)?;
+    if is_stateful {
+        validate_state_blob(&types, stage_name, "parameter 2 (state)", func_ty.params[2].1)?;
+    }
 
     let ComponentValType::Type(tuple_id) = result_ty else {
-        bail!("[{stage_name}] process-event result must be tuple<event, bench-ctx>");
+        bail!("[{stage_name}] {fn_name} result must be a tuple");
     };
     let ComponentDefinedType::Tuple(tuple) = &types[tuple_id] else {
-        bail!("[{stage_name}] process-event result must be tuple<event, bench-ctx>");
+        bail!("[{stage_name}] {fn_name} result must be a tuple");
     };
-    if tuple.types.len() != 2 {
+    let expected_tuple = if is_stateful { 3 } else { 2 };
+    if tuple.types.len() != expected_tuple {
         bail!(
-            "[{stage_name}] process-event result tuple has {} fields; expected 2",
+            "[{stage_name}] {fn_name} result tuple has {} fields; expected {expected_tuple}",
             tuple.types.len()
         );
     }
@@ -241,13 +264,46 @@ pub fn introspect_component_bytes(stage_name: &str, bytes: &[u8]) -> Result<Stag
         "result tuple field 1 (bench-ctx)",
         tuple.types[1],
     )?;
+    if is_stateful {
+        validate_state_blob(
+            &types,
+            stage_name,
+            "result tuple field 2 (state)",
+            tuple.types[2],
+        )?;
+    }
 
     Ok(StageSignature {
         stage_name: stage_name.to_string(),
         wasm_path: "<memory>".to_string(),
         input,
         output,
+        is_stateful,
     })
+}
+
+fn validate_state_blob(
+    types: &Types,
+    stage: &str,
+    location: &str,
+    ty: ComponentValType,
+) -> Result<()> {
+    let ComponentValType::Type(opt_id) = ty else {
+        bail!("[{stage}] {location} must be option<list<u8>>");
+    };
+    let ComponentDefinedType::Option(inner) = &types[opt_id] else {
+        bail!("[{stage}] {location} must be option<list<u8>>");
+    };
+    let ComponentValType::Type(list_id) = *inner else {
+        bail!("[{stage}] {location} must be option<list<u8>>");
+    };
+    let ComponentDefinedType::List(elem) = &types[list_id] else {
+        bail!("[{stage}] {location} must be option<list<u8>>");
+    };
+    if !matches!(elem, ComponentValType::Primitive(PrimitiveValType::U8)) {
+        bail!("[{stage}] {location} must be option<list<u8>>");
+    }
+    Ok(())
 }
 
 fn validate_bench_ctx(

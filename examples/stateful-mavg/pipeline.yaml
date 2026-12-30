@@ -1,0 +1,87 @@
+# stateful-mavg — stateful sliding-window moving average with strict per-key FIFO.
+#
+# Pipeline: source -> enrich (stateless) -> mavg (stateful, keyed by sensor_id) -> sink (oracle)
+#
+# Demonstrates:
+#   - Host-owned keyed state (64 shards) with strict per-key FIFO ordering
+#   - Zero-STW horizontal scaling (0 <-> 8) via ShardScheduler handoffs
+#   - Stateless + stateful fusion/split eligibility (enrich -> mavg)
+#   - Bit-exact verification against a single-threaded sequential oracle in sink.rs
+
+package: epico:stateful_mavg@1.0.0
+
+nodes:
+  - name: local
+    host: 127.0.0.1
+    force_tcp: false
+
+types:
+  reading:
+    sensor_id: string
+    key_seq:   u64
+    value:     f64
+
+  averaged:
+    sensor_id: string
+    key_seq:   u64
+    value:     f64
+    avg:       f64
+    count:     u64
+
+source:
+  placement: local
+  src: ./stages/source.rs
+
+sink:
+  placement: local
+  src: ./stages/sink.rs
+
+stages:
+  - name: enrich
+    placement: local
+    in:  reading
+    out: reading
+    src: ./stages/enrich.rs
+    scaling:
+      min: 0
+      max: 4
+      queue_up: 32
+      queue_down: 0
+      cooldown_up_s: 0.05
+      cooldown_down_s: 1.0
+
+  - name: mavg
+    placement: local
+    in:  reading
+    out: averaged
+    src: ./stages/mavg.rs
+    state:
+      key_field: sensor_id
+      shards: 64
+      max_keys: 100000
+      max_bytes: 67108864
+      max_entry_bytes: 4096
+    scaling:
+      min: 0
+      max: 8
+      queue_up: 32
+      queue_down: 0
+      cooldown_up_s: 0.05
+      cooldown_down_s: 0.5
+
+edges:
+  - enrich -> mavg
+
+fusible:
+  - enrich -> mavg
+
+deploy:
+  host: localhost
+  this_host: local
+  edge_impl: mpmc
+  source_format: binary
+  event_format: binary
+  compile_mode: aot
+  ingress_mode: inprocess
+  edge_cap: 4096
+  resource_sample_interval_ms: 0

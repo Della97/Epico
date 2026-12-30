@@ -90,10 +90,17 @@ pub(crate) enum MorphRequest {
     /// any workload effect. A surprising number here means the harness is
     /// wrong, not the intuition.
     Identity { stage: String },
+    /// Move a live stage (or fused stage) to another cluster host. Advances
+    /// `topology_generation` and increments the stage's `placement_version`.
+    Move { stage: String, target_host: String },
     /// Retune a live stage's regulator (`min`, `max`, `queue_up`). A deployment
     /// action, not a topology one: it is admitted against the generation like
     /// the others but never advances it. Produced by the control socket.
-    SetScaling { stage: String, update: crate::scaling::ScalingUpdate },
+    SetScaling {
+        stage: String,
+        update: crate::scaling::ScalingUpdate,
+        expect_placement_version: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -125,6 +132,7 @@ impl MorphRequest {
             Self::Fuse { a, b }      => format!("fuse {a} -> {b}"),
             Self::Split { fused }    => format!("split {fused}"),
             Self::Identity { stage } => format!("identity {stage}"),
+            Self::Move { stage, target_host } => format!("move {stage} -> {target_host}"),
             Self::SetScaling { stage, .. } => format!("set-scaling {stage}"),
         }
     }
@@ -139,6 +147,7 @@ impl MorphRequest {
             Self::Fuse { a, b }      => fused_stage_name(a, b),
             Self::Split { fused }    => fused.clone(),
             Self::Identity { stage } => stage.clone(),
+            Self::Move { stage, .. } => stage.clone(),
             Self::SetScaling { stage, .. } => stage.clone(),
         }
     }
@@ -148,6 +157,7 @@ impl MorphRequest {
             Self::Fuse { .. }     => "fuse",
             Self::Split { .. }    => "split",
             Self::Identity { .. } => "identity",
+            Self::Move { .. }     => "move",
             Self::SetScaling { .. } => "set-scaling",
         }
     }
@@ -198,6 +208,44 @@ pub(crate) struct StageRuntime {
     /// drain and join. Keeping it in `stages` during drain ensures
     /// `shutdown_all()` and `live_instance_total()` stay accurate.
     retiring:      bool,
+    /// Shared shard ownership scheduler for `EdgeInSrc::Sharded` stages, used
+    /// by zero-STW per-shard fluid cutover (`do_fuse` / `do_split`).
+    shard_sched:   Option<Arc<Mutex<crate::state::ShardScheduler>>>,
+}
+
+struct ControlPauseGuard {
+    edges: Vec<Arc<crate::state::ShardedEdge>>,
+}
+
+impl ControlPauseGuard {
+    fn new(edges: Vec<Arc<crate::state::ShardedEdge>>) -> Self {
+        for e in &edges {
+            e.set_control_paused(true);
+        }
+        Self { edges }
+    }
+}
+
+impl Drop for ControlPauseGuard {
+    fn drop(&mut self) {
+        for e in &self.edges {
+            e.set_control_paused(false);
+        }
+    }
+}
+
+fn fluid_cutover_enabled() -> bool {
+    std::env::var("EPICO_FLUID_CUTOVER")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+        .unwrap_or(true)
+}
+
+fn fluid_wave_size() -> usize {
+    std::env::var("EPICO_FLUID_WAVE")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(8)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -271,6 +319,67 @@ impl StageRuntime {
 /// The mutable stage set. Replaces the boot-time `Vec<JoinHandle>`: stages can
 /// now be started and stopped while the pipeline runs, which is the one real
 /// structural change M2 needs from the pre-existing runtime.
+#[derive(Debug, Clone)]
+pub(crate) struct PlacementEntry {
+    pub host: String,
+    pub version: u64,
+}
+
+#[derive(Debug)]
+struct PlacementTable {
+    hosts: Vec<String>,
+    by_stage: HashMap<String, PlacementEntry>,
+}
+
+impl PlacementTable {
+    fn from_config(config: &Config) -> Self {
+        let mut hosts: Vec<String> = Vec::new();
+        let mut push_host = |h: &str| {
+            let trimmed = h.trim();
+            if !trimmed.is_empty() && !hosts.iter().any(|x| x == trimmed) {
+                hosts.push(trimmed.to_owned());
+            }
+        };
+        push_host(&config.this_host);
+        for s in &config.pipeline {
+            push_host(&s.placement);
+        }
+        if let Ok(raw) = std::env::var("EPICO_VIRTUAL_HOSTS") {
+            for h in raw.split(',') {
+                push_host(h);
+            }
+        }
+        let mut by_stage: HashMap<String, PlacementEntry> = config
+            .pipeline
+            .iter()
+            .map(|s| {
+                (
+                    s.name.clone(),
+                    PlacementEntry {
+                        host: s.placement.clone(),
+                        version: 0,
+                    },
+                )
+            })
+            .collect();
+        if let Ok(raw) = std::env::var("EPICO_INITIAL_PLACEMENTS") {
+            for pair in raw.split(',') {
+                if let Some((stage, host)) = pair.split_once('=') {
+                    let stage = stage.trim();
+                    let host = host.trim();
+                    if !stage.is_empty() && !host.is_empty() {
+                        push_host(host);
+                        if let Some(entry) = by_stage.get_mut(stage) {
+                            entry.host = host.to_owned();
+                        }
+                    }
+                }
+            }
+        }
+        Self { hosts, by_stage }
+    }
+}
+
 pub(crate) struct Deployer {
     pub engine:       Engine,
     pub engine_settings: epico_engine::EngineSettings,
@@ -296,6 +405,14 @@ pub(crate) struct Deployer {
     /// Shared live replica budget (`intents.budget.max_instances`), enforced
     /// across all autoscalers.
     pub budget:       Arc<crate::scaling::ReplicaBudget>,
+    /// Process-wide host state manager for stateful stages.
+    pub state_mgr:    Arc<crate::state::StateManager>,
+    advertise_host:   String,
+    local_egress:     Mutex<Option<crate::inproc::Edge>>,
+    pumps:            Mutex<HashMap<String, crate::cluster::StageIngressPump>>,
+    route_overrides:  Mutex<HashMap<String, Vec<crate::cluster::OutRoute>>>,
+    cluster:          Mutex<Option<Arc<crate::cluster::ClusterCoordinator>>>,
+    placements:       Mutex<PlacementTable>,
     stages:           Mutex<HashMap<String, StageRuntime>>,
     /// True while a transition is in flight. Read by the supervisor loop, which
     /// must not mistake a transient empty/quiescing stage set for a crash, and
@@ -323,6 +440,7 @@ impl Deployer {
         templates:    HashMap<String, StageDeployment>,
         timings:      Arc<TimingRegistry>,
         physical_transfers: Arc<crate::telemetry::physical::PhysicalTransferRegistry>,
+        state_mgr:    Arc<crate::state::StateManager>,
         transition_timeout: Duration,
     ) -> Self {
         let budget_limit = config
@@ -330,11 +448,32 @@ impl Deployer {
             .as_ref()
             .and_then(|i| i.budget.as_ref())
             .and_then(|b| b.max_instances);
+        let advertise_host = std::env::var("EPICO_ADVERTISE_HOST")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                config
+                    .nodes
+                    .iter()
+                    .find(|n| n.name == config.this_host)
+                    .map(|n| n.host.clone())
+                    .filter(|h| !h.is_empty() && h != "0.0.0.0")
+            })
+            .unwrap_or_else(|| "127.0.0.1".to_owned());
+        let placements = Mutex::new(PlacementTable::from_config(&config));
         Deployer {
             engine, engine_settings, telemetry, test_start, compile_mode, event_format, fuse_impl,
             log, config, templates, timings, physical_transfers,
             scaling: Arc::new(crate::scaling::ScalingTable::default()),
             budget: Arc::new(crate::scaling::ReplicaBudget::new(budget_limit)),
+            state_mgr,
+            advertise_host,
+            local_egress: Mutex::new(None),
+            pumps: Mutex::new(HashMap::new()),
+            route_overrides: Mutex::new(HashMap::new()),
+            cluster: Mutex::new(None),
+            placements,
             stages: Mutex::new(HashMap::new()),
             morph_in_flight: Arc::new(AtomicBool::new(false)),
             topology_generation: Arc::new(AtomicU64::new(0)),
@@ -349,6 +488,128 @@ impl Deployer {
 
     pub(crate) fn current_generation(&self) -> u64 {
         self.topology_generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn advertise_host(&self) -> &str {
+        &self.advertise_host
+    }
+
+    pub(crate) fn set_local_egress(&self, edge: crate::inproc::Edge) {
+        *self.local_egress.lock().expect("local_egress poisoned") = Some(edge);
+    }
+
+    pub(crate) fn set_cluster(&self, coord: Arc<crate::cluster::ClusterCoordinator>) {
+        *self.cluster.lock().expect("cluster mutex poisoned") = Some(coord);
+    }
+
+    pub(crate) fn cluster(&self) -> Option<Arc<crate::cluster::ClusterCoordinator>> {
+        self.cluster.lock().expect("cluster mutex poisoned").clone()
+    }
+
+    pub(crate) fn register_known_hosts(&self, extra: &[String]) {
+        let mut tbl = self.placements.lock().expect("placement table poisoned");
+        for h in extra {
+            let trimmed = h.trim();
+            if !trimmed.is_empty() && !tbl.hosts.iter().any(|x| x == trimmed) {
+                tbl.hosts.push(trimmed.to_owned());
+            }
+        }
+    }
+
+    pub(crate) fn sync_shadow_scaling(
+        &self,
+        stage_name: &str,
+        snap: crate::scaling::ScalingSnapshot,
+        ceiling: Option<usize>,
+    ) {
+        self.scaling.set_snapshot(stage_name, snap, ceiling);
+    }
+
+    pub(crate) fn commit_placement_move(&self, stage: &str, halves: &[String], target_host: &str) {
+        let mut tbl = self.placements.lock().expect("placement table poisoned");
+        let next_ver = tbl
+            .by_stage
+            .get(stage)
+            .map_or(0, |e| e.version)
+            .saturating_add(1);
+        tbl.by_stage.insert(
+            stage.to_owned(),
+            PlacementEntry {
+                host: target_host.to_owned(),
+                version: next_ver,
+            },
+        );
+        for h in halves {
+            let h_ver = tbl
+                .by_stage
+                .get(h)
+                .map_or(0, |e| e.version)
+                .saturating_add(1);
+            tbl.by_stage.insert(
+                h.clone(),
+                PlacementEntry {
+                    host: target_host.to_owned(),
+                    version: h_ver,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn register_fused_placement(&self, fused_name: &str, a: &str, b: &str, host: &str) {
+        let pa = self.placement_of(a);
+        let pb = self.placement_of(b);
+        let mut tbl = self.placements.lock().expect("placement table poisoned");
+        tbl.by_stage.insert(
+            fused_name.to_owned(),
+            PlacementEntry {
+                host: host.to_owned(),
+                version: pa.version.max(pb.version),
+            },
+        );
+    }
+
+    pub(crate) fn known_hosts(&self) -> Vec<String> {
+        self.placements
+            .lock()
+            .expect("placement table poisoned")
+            .hosts
+            .clone()
+    }
+
+    pub(crate) fn placement_of(&self, stage: &str) -> PlacementEntry {
+        let tbl = self.placements.lock().expect("placement table poisoned");
+        if let Some(e) = tbl.by_stage.get(stage) {
+            return e.clone();
+        }
+        drop(tbl);
+        if let Some(dep) = self.deployment_of(stage) {
+            if let Some(first_half) = dep.stage.fused_from.first() {
+                let tbl = self.placements.lock().expect("placement table poisoned");
+                if let Some(e) = tbl.by_stage.get(&first_half.name) {
+                    return e.clone();
+                }
+            }
+            return PlacementEntry {
+                host: dep.stage.placement,
+                version: 0,
+            };
+        }
+        PlacementEntry {
+            host: self.config.this_host.clone(),
+            version: 0,
+        }
+    }
+
+    pub(crate) fn live_fusion_illegal_reason(&self, a: &str, b: &str) -> Option<String> {
+        let pa = self.placement_of(a);
+        let pb = self.placement_of(b);
+        if pa.host != pb.host {
+            return Some(format!(
+                "{a} is placed on {:?} but {b} on {:?}; fusion requires co-location",
+                pa.host, pb.host
+            ));
+        }
+        self.config.fusion_illegal_reason(a, b)
     }
 
     /// Like [`Deployer::command`], but admitted against the generation the
@@ -378,6 +639,7 @@ impl Deployer {
         !stages.is_empty()
             && stages.values().all(|stage| {
                 stage.handle.as_ref().map(|handle| handle.is_finished()).unwrap_or(true)
+                    && !stage.barrier.is_finishing()
             })
     }
 
@@ -572,6 +834,9 @@ impl Deployer {
     }
 
     pub(crate) fn live_stage_names(&self) -> Vec<String> {
+        if let Some(coord) = self.cluster() {
+            return coord.live_stage_names();
+        }
         let stages = self.stages.lock().expect("stage registry poisoned");
         let mut names: Vec<String> = stages
             .iter()
@@ -586,6 +851,12 @@ impl Deployer {
     /// ownership ledger until each join succeeds; timed-out entries are not
     /// removed and therefore cannot have their identities or indices reused.
     pub(crate) fn shutdown_all(&self, timeout: Duration) -> bool {
+        {
+            let mut pumps = self.pumps.lock().expect("pumps mutex poisoned");
+            for (_, p) in pumps.drain() {
+                p.drain_and_stop();
+            }
+        }
         {
             let stages = self.stages.lock().expect("stage registry poisoned");
             for runtime in stages.values() {
@@ -639,6 +910,15 @@ impl Deployer {
     /// `min_replicas`, used to bring a morphed stage up at the right size
     /// immediately instead of waiting for the queue to build.
     pub(crate) fn spawn_stage(&self, dep: StageDeployment, initial_replicas: usize) -> bool {
+        self.spawn_stage_with_mode(dep, initial_replicas, crate::state::FluidMode::Normal)
+    }
+
+    pub(crate) fn spawn_stage_with_mode(
+        &self,
+        dep: StageDeployment,
+        initial_replicas: usize,
+        fluid_mode: crate::state::FluidMode,
+    ) -> bool {
         let name          = dep.stage.name.clone();
         let stop          = Arc::new(AtomicBool::new(false));
         let barrier       = Arc::new(StageEosBarrier::new(dep.expected_in.max(1)));
@@ -669,12 +949,34 @@ impl Deployer {
         // between spawn and the stage's first tick sees an idle stage rather
         // than a missing one.
         let timing_c  = self.timings.get_or_insert(&name);
-        let on_mesh = matches!(dep.in_edge, crate::spsc::EdgeInSrc::Mesh(_))
-            || dep.out_edges.iter().any(|e| matches!(e, crate::spsc::EdgeOutSrc::Mesh { .. }));
-        let scaling_c = self
-            .scaling
-            .set(&dep.stage, on_mesh.then_some(dep.stage.slo.max_replicas));
+        let out_on_mesh = dep
+            .out_edges
+            .iter()
+            .any(|e| matches!(e, crate::spsc::EdgeOutSrc::Mesh { .. }));
+        let hard_cap = match (&dep.in_edge, out_on_mesh) {
+            (crate::spsc::EdgeInSrc::Mesh(_), _) | (_, true) => Some(dep.stage.slo.max_replicas),
+            (crate::spsc::EdgeInSrc::Sharded(se), false) => Some(se.num_shards),
+            _ => None,
+        };
+        let scaling_c = self.scaling.set(&dep.stage, hard_cap);
         let budget_c = self.budget.clone();
+        let state_mgr_c = self.state_mgr.clone();
+        let shard_sched = if let crate::spsc::EdgeInSrc::Sharded(ref se) = dep.in_edge {
+            let logical_stages: Vec<String> = if dep.stage.fused_from.is_empty() {
+                vec![dep.stage.name.clone()]
+            } else {
+                dep.stage.fused_from.iter().map(|h| h.name.clone()).collect()
+            };
+            Some(Arc::new(Mutex::new(crate::state::ShardScheduler::new(
+                se.clone(),
+                self.state_mgr.clone(),
+                logical_stages,
+                fluid_mode,
+            ))))
+        } else {
+            None
+        };
+        let shard_sched_c = shard_sched.clone();
         let physical_c = self.physical_transfers.clone();
         let generation = dep.generation;
 
@@ -689,18 +991,37 @@ impl Deployer {
                 stage_c, ctrl_port, cw, in_edge, out_edges, output_targets, physical_c,
                 generation, engine_c, engine_settings_c, stage_log, tel_c,
                 test_start, compile_c, format_c, prepared_c, barrier_c, stop_c, initial_replicas, live_c,
-                ready_c, timing_c, qd_c, scaling_c, budget_c,
+                ready_c, timing_c, qd_c, scaling_c, budget_c, state_mgr_c, shard_sched_c,
             );
         });
 
         stages.insert(name, StageRuntime {
             stop, handle: Some(handle), barrier, live_replicas, ready, queue_depth,
-            deployment: dep, retiring: false,
+            deployment: dep, retiring: false, shard_sched,
         });
         true
     }
 
+    fn shard_scheduler_of(&self, name: &str) -> Option<Arc<Mutex<crate::state::ShardScheduler>>> {
+        let stages = self.stages.lock().expect("stage registry poisoned");
+        stages.get(name).and_then(|rt| rt.shard_sched.clone())
+    }
+
+    fn has_fluid_pool_headroom(&self, replacement_slots: usize) -> bool {
+        match self.engine_settings.pool_component_instances {
+            Some(cap) => self.live_instance_total().saturating_add(replacement_slots) <= cap as usize,
+            None => true,
+        }
+    }
+
     pub(crate) fn stage_signals(&self) -> HashMap<String, crate::controller::StageSignal> {
+        if let Some(coord) = self.cluster() {
+            return coord.merged_stage_signals(self);
+        }
+        self.local_stage_signals()
+    }
+
+    pub(crate) fn local_stage_signals(&self) -> HashMap<String, crate::controller::StageSignal> {
         let stages = self.stages.lock().expect("stage registry poisoned");
         stages
             .iter()
@@ -723,6 +1044,9 @@ impl Deployer {
     }
 
     pub(crate) fn live_fusions(&self) -> Vec<(String, Vec<String>)> {
+        if let Some(coord) = self.cluster() {
+            return coord.live_fusions();
+        }
         let stages = self.stages.lock().expect("stage registry poisoned");
         let mut out: Vec<(String, Vec<String>)> = stages
             .iter()
@@ -738,11 +1062,412 @@ impl Deployer {
 
     /// Instance-pool slots currently committed to live (and retiring) replicas.
     pub(crate) fn live_instance_total(&self) -> usize {
+        if let Some(coord) = self.cluster() {
+            return coord.total_live_instances(self);
+        }
+        self.local_live_instance_total()
+    }
+
+    pub(crate) fn local_live_instance_total(&self) -> usize {
         let stages = self.stages.lock().expect("stage registry poisoned");
         stages
             .values()
             .map(|stage| stage.live().saturating_mul(stage.deployment.stage.instance_slots()))
             .sum()
+    }
+
+    pub(crate) fn local_live_of(&self, name: &str) -> usize {
+        self.live_of(name)
+    }
+
+    pub(crate) fn host_resources(&self, host: &str) -> Option<(f32, f64)> {
+        if host == self.config.this_host {
+            return self.telemetry.lock().ok().and_then(|tel| {
+                tel.resource_samples
+                    .last()
+                    .map(|s| (s.cpu_pct, s.rss_bytes as f64 / (1024.0 * 1024.0)))
+            });
+        }
+        self.cluster().and_then(|c| c.host_resources(host))
+    }
+
+    pub(crate) fn remote_backpressure(&self) -> HashMap<String, Option<bool>> {
+        self.cluster()
+            .map(|c| c.remote_backpressure())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn local_node_status(&self) -> crate::cluster::NodeStatusSnapshot {
+        let (pressure, cpu_pct, rss_bytes) = self
+            .telemetry
+            .lock()
+            .map(|tel| {
+                let p: HashMap<String, Option<bool>> = tel
+                    .output_backpressure_samples
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.last().and_then(|(_, p)| *p)))
+                    .collect();
+                let res = tel.resource_samples.last().map(|s| (s.cpu_pct, s.rss_bytes));
+                (p, res.map(|r| r.0), res.map(|r| r.1))
+            })
+            .unwrap_or_default();
+
+        let stages_guard = self.stages.lock().expect("stage registry poisoned");
+        let mut stages = Vec::new();
+        for (name, rt) in stages_guard.iter().filter(|(_, rt)| !rt.retiring) {
+            let params = self.scaling.get(name);
+            let snap = params.as_ref().map(|p| p.snapshot());
+            let slo = &rt.deployment.stage.slo;
+            let timing = self.timings.get_or_insert(name);
+            stages.push(crate::cluster::RemoteStageStatus {
+                name: name.clone(),
+                fused_from: rt
+                    .deployment
+                    .stage
+                    .fused_from
+                    .iter()
+                    .map(|h| h.name.clone())
+                    .collect(),
+                live: rt.live(),
+                min: snap.map_or(slo.min_replicas, |s| s.min),
+                max: snap.map_or(slo.max_replicas, |s| s.max),
+                queue_up: snap.map_or(slo.queue_up.unwrap_or(50.0), |s| s.queue_up),
+                ceiling: params.as_ref().and_then(|p| p.ceiling()),
+                queue_depth: rt.queue_depth.load(Ordering::Relaxed),
+                backpressured: pressure.get(name).copied().flatten(),
+                events: timing.events.load(Ordering::Relaxed),
+                total_ns: timing.total_ns.load(Ordering::Relaxed),
+                serde_ns: timing.serde_ns.load(Ordering::Relaxed),
+                input_wait_ns: timing.input_wait_ns.load(Ordering::Relaxed),
+                output_blocked_ns: timing.output_blocked_ns.load(Ordering::Relaxed),
+            });
+        }
+        drop(stages_guard);
+
+        crate::cluster::NodeStatusSnapshot {
+            host: self.config.this_host.clone(),
+            live_instances: self.local_live_instance_total(),
+            cpu_pct,
+            rss_bytes,
+            stages,
+        }
+    }
+
+    // ── Local hosted-stage primitives (used by Coordinator & Worker RPC) ─────
+
+    fn in_edge_for_stage(&self, stage: &str) -> Result<EdgeInSrc, String> {
+        if let Some(dep) = self.deployment_of(stage) {
+            return Ok(dep.in_edge);
+        }
+        if let Some(tmpl) = self.templates.get(stage) {
+            return Ok(tmpl.in_edge.clone());
+        }
+        // Fused `a_b` before spawn shares `a`'s input edge.
+        for (a, b) in self.config.fusible_pairs() {
+            if fused_stage_name(&a, &b) == stage {
+                if let Some(tmpl_a) = self.templates.get(&a) {
+                    return Ok(tmpl_a.in_edge.clone());
+                }
+            }
+        }
+        Err(format!("no input edge template for stage {stage:?}"))
+    }
+
+    pub(crate) fn ensure_local_pump(&self, stage: &str) -> Result<String, String> {
+        let mut pumps = self.pumps.lock().expect("pumps mutex poisoned");
+        if let Some(p) = pumps.get(stage) {
+            return Ok(p.uri().to_owned());
+        }
+        let in_src = self.in_edge_for_stage(stage)?;
+        let edge_out = match in_src {
+            EdgeInSrc::Ring(e) => crate::spsc::EdgeOut::Ring(e),
+            EdgeInSrc::Sharded(se) => crate::spsc::EdgeOut::Sharded(se.producer()),
+            _ => {
+                return Err(format!(
+                    "stage {stage:?} input edge does not support dynamic ZMQ ingress pump"
+                ))
+            }
+        };
+        let pump = crate::cluster::StageIngressPump::bind(
+            "0.0.0.0",
+            &self.advertise_host,
+            0,
+            edge_out,
+            stage,
+            self.log.with_component(&format!("cluster/pump/{stage}")),
+        )?;
+        let uri = pump.uri().to_owned();
+        pumps.insert(stage.to_owned(), pump);
+        Ok(uri)
+    }
+
+    pub(crate) fn stop_local_pump(&self, stage: &str) {
+        let removed = self.pumps.lock().expect("pumps mutex poisoned").remove(stage);
+        if let Some(p) = removed {
+            p.drain_and_stop();
+        }
+    }
+
+    fn rename_local_pump(&self, from: &str, to: &str) {
+        let mut pumps = self.pumps.lock().expect("pumps mutex poisoned");
+        if let Some(p) = pumps.remove(from) {
+            pumps.insert(to.to_owned(), p);
+        }
+    }
+
+    pub(crate) fn resolve_local_out_routes(
+        &self,
+        routes: &[crate::cluster::OutRoute],
+    ) -> Result<(Vec<EdgeOutSrc>, Vec<String>), String> {
+        let mut edges = Vec::with_capacity(routes.len());
+        let mut addrs = Vec::with_capacity(routes.len());
+        for route in routes {
+            match route {
+                crate::cluster::OutRoute::LocalStage(target) => {
+                    let in_src = self.in_edge_for_stage(target)?;
+                    match in_src {
+                        EdgeInSrc::Ring(e) => {
+                            edges.push(EdgeOutSrc::Ring(e));
+                            addrs.push(String::new());
+                        }
+                        EdgeInSrc::Sharded(se) => {
+                            edges.push(EdgeOutSrc::Sharded(se));
+                            addrs.push(String::new());
+                        }
+                        _ => {
+                            return Err(format!(
+                                "local target {target:?} has incompatible input edge"
+                            ))
+                        }
+                    }
+                }
+                crate::cluster::OutRoute::LocalEgress => {
+                    let eg = self
+                        .local_egress
+                        .lock()
+                        .expect("local_egress poisoned")
+                        .clone()
+                        .ok_or_else(|| "node has no local collector egress edge".to_owned())?;
+                    edges.push(EdgeOutSrc::Ring(eg));
+                    addrs.push(String::new());
+                }
+                crate::cluster::OutRoute::Zmq(uri) => {
+                    edges.push(EdgeOutSrc::None);
+                    addrs.push(uri.clone());
+                }
+            }
+        }
+        Ok((edges, addrs))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hosted_spawn_stage(
+        &self,
+        stage: &str,
+        halves: Option<Vec<String>>,
+        initial_replicas: usize,
+        scaling: crate::scaling::ScalingSnapshot,
+        out_routes: Vec<crate::cluster::OutRoute>,
+        need_pump: bool,
+        generation: u64,
+    ) -> Result<Option<String>, String> {
+        let (out_edges, out_addrs) = self.resolve_local_out_routes(&out_routes)?;
+        let mut dep = if let Some(ref hs) = halves.filter(|v| v.len() == 2) {
+            let (a, b) = (&hs[0], &hs[1]);
+            let a_tmpl = self
+                .templates
+                .get(a)
+                .ok_or_else(|| format!("missing template for half {a}"))?;
+            let b_tmpl = self
+                .templates
+                .get(b)
+                .ok_or_else(|| format!("missing template for half {b}"))?;
+            let any_stateful = a_tmpl.stage.is_stateful() || b_tmpl.stage.is_stateful();
+            let composed_wasm = if any_stateful {
+                None
+            } else {
+                match self.fuse_impl {
+                    crate::config::FuseImpl::Chain => None,
+                    crate::config::FuseImpl::Composed => self.config.composed_wasm(a, b),
+                }
+            };
+            let mut st = a_tmpl.stage.clone();
+            st.name = stage.to_owned();
+            st.placement = self.config.this_host.clone();
+            st.fused_from = vec![
+                FusedHalf {
+                    name: a_tmpl.stage.name.clone(),
+                    wasm: a_tmpl.stage.wasm.clone(),
+                    state: a_tmpl.stage.state.clone(),
+                },
+                FusedHalf {
+                    name: b_tmpl.stage.name.clone(),
+                    wasm: b_tmpl.stage.wasm.clone(),
+                    state: b_tmpl.stage.state.clone(),
+                },
+            ];
+            st.state = a_tmpl.stage.state.clone().or_else(|| b_tmpl.stage.state.clone());
+            st.composed_wasm = composed_wasm;
+            StageDeployment {
+                stage: st,
+                in_edge: a_tmpl.in_edge.clone(),
+                out_edges: Vec::new(),
+                output_targets: b_tmpl.output_targets.clone(),
+                ctrl_port: a_tmpl.ctrl_port,
+                credit_window: a_tmpl.credit_window,
+                expected_in: a_tmpl.expected_in,
+                generation,
+                prepared_chain: None,
+            }
+        } else {
+            self.templates
+                .get(stage)
+                .cloned()
+                .ok_or_else(|| format!("unknown stage template {stage:?}"))?
+        };
+
+        dep.stage.placement = self.config.this_host.clone();
+        dep.stage.slo.min_replicas = scaling.min;
+        dep.stage.slo.max_replicas = scaling.max;
+        dep.stage.slo.queue_up = Some(scaling.queue_up);
+        dep.stage.outputs = out_addrs.clone();
+        dep.stage.output = out_addrs.first().cloned();
+        dep.out_edges = out_edges;
+        dep.generation = generation;
+
+        let pump_uri = if need_pump {
+            Some(self.ensure_local_pump(stage)?)
+        } else {
+            None
+        };
+
+        let init = if initial_replicas == 0 {
+            0
+        } else {
+            initial_replicas.clamp(1, scaling.max.max(1))
+        };
+        let prep_init = init.max(scaling.min).min(scaling.max.max(1));
+        let mut replacements = vec![(dep, prep_init)];
+        self.prepare_replacements(&mut replacements, &[])?;
+        let (prepared_dep, _) = replacements.pop().expect("prepared stage");
+
+        self.route_overrides
+            .lock()
+            .expect("route_overrides poisoned")
+            .insert(stage.to_owned(), out_routes);
+
+        if !self.spawn_stage(prepared_dep, init) {
+            return Err(format!("could not spawn stage {stage:?} on {}", self.config.this_host));
+        }
+        self.wait_replacement_readiness(&[stage], self.transition_timeout)?;
+        Ok(pump_uri)
+    }
+
+    pub(crate) fn hosted_rewire_stage(
+        &self,
+        stage: &str,
+        out_routes: Vec<crate::cluster::OutRoute>,
+        generation: u64,
+    ) -> Result<(), String> {
+        let mut current = self
+            .deployment_of(stage)
+            .ok_or_else(|| format!("cannot rewire non-live stage {stage:?}"))?;
+        let live = self.live_of(stage);
+        if let Some(sc) = self.scaling.get(stage).map(|p| p.snapshot()) {
+            current.stage.slo.min_replicas = sc.min;
+            current.stage.slo.max_replicas = sc.max;
+            current.stage.slo.queue_up = Some(sc.queue_up);
+        }
+        let (out_edges, out_addrs) = self.resolve_local_out_routes(&out_routes)?;
+        current.out_edges = out_edges;
+        current.stage.outputs = out_addrs.clone();
+        current.stage.output = out_addrs.first().cloned();
+        current.generation = generation;
+
+        let initial = live.max(1).min(current.stage.slo.max_replicas.max(1));
+        let mut replacements = vec![(current, initial)];
+        self.prepare_replacements(&mut replacements, &[stage])?;
+        let (prepared, _) = replacements.pop().expect("prepared rewire replacement");
+
+        let old = retire_for_transaction(self, stage)
+            .ok_or_else(|| format!("retiring {stage:?} for rewire failed"))?;
+        self.route_overrides
+            .lock()
+            .expect("route_overrides poisoned")
+            .insert(stage.to_owned(), out_routes);
+        if !self.spawn_stage(prepared, initial) {
+            return Err(format!("respawning {stage:?} after rewire failed"));
+        }
+        self.wait_replacement_readiness(&[stage], self.transition_timeout)?;
+        carry_eos_forward(self, stage, [Some(old), None]);
+        Ok(())
+    }
+
+    pub(crate) fn hosted_drain_and_retire(&self, stage: &str) -> Result<(), String> {
+        // 1. Drain any remaining remote ZMQ frames into `stage.in_edge` and close pump.
+        self.stop_local_pump(stage);
+        // 2. Let live workers finish draining `stage.in_edge` before stopping them.
+        if let Some(dep) = self.deployment_of(stage) {
+            if !self.wait_edge_empty(stage, &dep.in_edge) {
+                return Err(format!("stage {stage:?} input queue did not drain within timeout"));
+            }
+        }
+        // 3. Retire workers (flushing outbound ZMQ PUSH sockets via `zmq_ctx_term`).
+        let _retired = retire_for_transaction(self, stage)
+            .ok_or_else(|| format!("retiring {stage:?} on {} failed", self.config.this_host))?;
+        Ok(())
+    }
+
+    pub(crate) fn hosted_set_scaling(
+        &self,
+        stage: &str,
+        update: &crate::scaling::ScalingUpdate,
+    ) -> Result<crate::scaling::ScalingSnapshot, String> {
+        let params = self
+            .scaling
+            .get(stage)
+            .ok_or_else(|| format!("unknown stage {stage}"))?;
+        params.apply(update)
+    }
+
+    pub(crate) fn sync_worker_generation(&self, generation: u64) {
+        self.topology_generation.store(generation, Ordering::Release);
+    }
+
+    pub(crate) fn hosted_fuse(&self, a: &str, b: &str) -> Result<(), String> {
+        self.commit_placement_move(a, &[], &self.config.this_host);
+        self.commit_placement_move(b, &[], &self.config.this_host);
+        if !do_fuse(self, a, b) {
+            return Err(format!("fuse {a} -> {b} failed on {}", self.config.this_host));
+        }
+        let fused_name = fused_stage_name(a, b);
+        self.rename_local_pump(a, &fused_name);
+        Ok(())
+    }
+
+    pub(crate) fn hosted_split(
+        &self,
+        fused: &str,
+        b_out_routes: Vec<crate::cluster::OutRoute>,
+    ) -> Result<(), String> {
+        let dep = self
+            .deployment_of(fused)
+            .ok_or_else(|| format!("{fused} is not live on {}", self.config.this_host))?;
+        if dep.stage.fused_from.len() != 2 {
+            return Err(format!("{fused} is not a binary fused stage"));
+        }
+        let a = dep.stage.fused_from[0].name.clone();
+        let b = dep.stage.fused_from[1].name.clone();
+        {
+            let mut ov = self.route_overrides.lock().expect("route_overrides poisoned");
+            ov.insert(a.clone(), vec![crate::cluster::OutRoute::LocalStage(b.clone())]);
+            ov.insert(b, b_out_routes);
+        }
+        if !do_split(self, fused) {
+            return Err(format!("split {fused} failed on {}", self.config.this_host));
+        }
+        self.rename_local_pump(fused, &a);
+        Ok(())
     }
 
     /// Retire a stage while keeping it registered in `self.stages` (`retiring =
@@ -835,7 +1560,7 @@ impl Deployer {
     /// Once that is true the run is finishing and a morph must be refused: the
     /// stage set is about to change shape underneath a barrier that can no
     /// longer be satisfied.
-    fn eos_in_progress(&self) -> bool {
+    pub(crate) fn eos_in_progress(&self) -> bool {
         let stages = self.stages.lock().expect("stage registry poisoned");
         stages.values().any(|s| s.barrier.all_markers_seen() || s.barrier.is_finishing())
     }
@@ -845,7 +1570,7 @@ impl Deployer {
                      new_count, None, None, None);
     }
 
-    fn record_action(
+    pub(crate) fn record_action(
         &self,
         command: &MorphCommand,
         status: &str,
@@ -919,8 +1644,13 @@ fn apply(dep: &Deployer, command: MorphCommand) {
     let what    = req.describe();
     let subject = req.subject();
 
-    if let MorphRequest::SetScaling { stage, update } = req {
-        match admit_set_scaling(dep, stage, update) {
+    if let MorphRequest::SetScaling {
+        stage,
+        update,
+        expect_placement_version,
+    } = req
+    {
+        match admit_set_scaling(dep, stage, update, *expect_placement_version) {
             Ok(snap) => {
                 info!(dep.log, "set-scaling committed", stage = stage.as_str(),
                       action_id = command.action_id, min = snap.min, max = snap.max,
@@ -952,6 +1682,7 @@ fn apply(dep: &Deployer, command: MorphCommand) {
 
     let t0 = Instant::now();
     dep.morph_in_flight.store(true, Ordering::SeqCst);
+    let _morph_budget = dep.budget.pause_scale_ups_for_morph();
     info!(dep.log, "morph begin", request = what.as_str(), action_id = command.action_id);
     dep.record_action(&command, "accepted", current_generation, "generation admitted");
     // `morph_begin` and `morph_end` BRACKET the transition on the subject
@@ -960,14 +1691,62 @@ fn apply(dep: &Deployer, command: MorphCommand) {
     // without any new telemetry.
     dep.record(&subject, "morph_begin", 0);
 
-    let ok = match &req {
-        MorphRequest::Fuse { a, b }      => do_fuse(dep, a, b),
-        MorphRequest::Split { fused }    => do_split(dep, fused),
-        MorphRequest::Identity { stage } => do_identity(dep, stage),
-        MorphRequest::SetScaling { .. }  => unreachable!("handled before actuation"),
+    let ok = if let Some(coord) = dep.cluster() {
+        let next_gen = current_generation.saturating_add(1);
+        match &req {
+            MorphRequest::Fuse { a, b } => match coord.apply_fuse(dep, a, b, next_gen) {
+                Ok(()) => {
+                    dep.record(&subject, "fuse", 0);
+                    true
+                }
+                Err(reason) => {
+                    warn!(dep.log, "cluster fuse refused", a = a, b = b, reason = reason.as_str());
+                    false
+                }
+            },
+            MorphRequest::Split { fused } => match coord.apply_split(dep, fused, next_gen) {
+                Ok(()) => {
+                    dep.record(&subject, "split", 0);
+                    true
+                }
+                Err(reason) => {
+                    warn!(dep.log, "cluster split refused", stage = fused, reason = reason.as_str());
+                    false
+                }
+            },
+            MorphRequest::Move { stage, target_host } => {
+                match coord.apply_move(dep, stage, target_host, next_gen) {
+                    Ok(reps) => {
+                        dep.record(&subject, "move", reps);
+                        true
+                    }
+                    Err(reason) => {
+                        warn!(
+                            dep.log,
+                            "cluster move refused",
+                            stage = stage,
+                            target_host = target_host,
+                            reason = reason.as_str()
+                        );
+                        false
+                    }
+                }
+            }
+            MorphRequest::Identity { stage } => do_identity(dep, stage),
+            MorphRequest::SetScaling { .. } => unreachable!("handled before actuation"),
+        }
+    } else {
+        match &req {
+            MorphRequest::Fuse { a, b }      => do_fuse(dep, a, b),
+            MorphRequest::Split { fused }    => do_split(dep, fused),
+            MorphRequest::Identity { stage } => do_identity(dep, stage),
+            MorphRequest::Move { stage, target_host } => do_move(dep, stage, target_host),
+            MorphRequest::SetScaling { .. }  => unreachable!("handled before actuation"),
+        }
     };
 
     let switch_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    drop(_morph_budget);
     dep.morph_in_flight.store(false, Ordering::SeqCst);
     if ok {
         let resulting_generation = dep
@@ -1013,8 +1792,25 @@ fn admit_set_scaling(
     dep: &Deployer,
     stage: &str,
     update: &crate::scaling::ScalingUpdate,
+    expect_placement_version: Option<u64>,
 ) -> Result<crate::scaling::ScalingSnapshot, String> {
-    let live_info: Vec<(String, usize)> = {
+    let params = validate_set_scaling(dep, stage, update, expect_placement_version)
+        .map_err(|(_, msg)| msg)?;
+    if let Some(coord) = dep.cluster() {
+        return coord.apply_set_scaling(dep, stage, update);
+    }
+    params.apply(update)
+}
+
+pub(crate) fn validate_set_scaling(
+    dep: &Deployer,
+    stage: &str,
+    update: &crate::scaling::ScalingUpdate,
+    expect_placement_version: Option<u64>,
+) -> Result<Arc<crate::scaling::ScalingParams>, (&'static str, String)> {
+    let live_info: Vec<(String, usize)> = if let Some(coord) = dep.cluster() {
+        coord.live_stage_slots(dep)
+    } else {
         let stages = dep.stages.lock().expect("stage registry poisoned");
         stages
             .iter()
@@ -1023,14 +1819,32 @@ fn admit_set_scaling(
             .collect()
     };
     if !live_info.iter().any(|(s, _)| s == stage) {
-        return Err(format!("unknown stage {stage}"));
+        return Err(("not_live", format!("unknown stage {stage}")));
+    }
+    if let Some(exp_pv) = expect_placement_version {
+        let cur_pv = dep.placement_of(stage).version;
+        if exp_pv != cur_pv {
+            return Err((
+                "stale_placement_version",
+                format!(
+                    "stale placement_version for {stage}: expected {exp_pv}, current {cur_pv}"
+                ),
+            ));
+        }
     }
     let params = dep
         .scaling
         .get(stage)
-        .ok_or_else(|| format!("unknown stage {stage}"))?;
+        .ok_or_else(|| ("not_live", format!("unknown stage {stage}")))?;
     let cur = params.snapshot();
-    let next = params.preview(update)?;
+    let next = params.preview(update).map_err(|msg| {
+        let code = if msg.contains("exceeds mesh capacity") {
+            "ceiling_exceeded"
+        } else {
+            "invalid_request"
+        };
+        (code, msg)
+    })?;
 
     // Check replica-count budget (Σ max <= max_instances).
     let declared = dep
@@ -1060,7 +1874,7 @@ fn admit_set_scaling(
     };
     let sum = sum_replicas(next.max);
     if sum > cap && sum > sum_replicas(cur.max) {
-        return Err(format!("over budget: {sum} > {what} {cap}"));
+        return Err(("over_budget", format!("over budget: {sum} > {what} {cap}")));
     }
 
     // Check engine component-instance pool capacity (Σ max * instance_slots()).
@@ -1083,9 +1897,10 @@ fn admit_set_scaling(
             dep.engine_settings.pool_component_instances,
             0,
             &[next_slots],
-        )?;
+        )
+        .map_err(|msg| ("over_budget", msg))?;
     }
-    params.apply(update)
+    Ok(params)
 }
 
 fn retire_for_transaction(dep: &Deployer, stage: &str) -> Option<RetiredStage> {
@@ -1125,10 +1940,83 @@ fn retire_for_transaction(dep: &Deployer, stage: &str) -> Option<RetiredStage> {
     }
 }
 
+/// Move a live stage (or fused stage and its constituent halves) to `target_host`.
+fn do_move(dep: &Deployer, stage: &str, target_host: &str) -> bool {
+    let Some(cur_dep) = dep.deployment_of(stage) else {
+        warn!(dep.log, "move refused: stage is not currently live", stage = stage);
+        return false;
+    };
+    let halves: Vec<String> = cur_dep
+        .stage
+        .fused_from
+        .iter()
+        .map(|h| h.name.clone())
+        .collect();
+    {
+        let mut tbl = dep.placements.lock().expect("placement table poisoned");
+        if !tbl.hosts.iter().any(|h| h == target_host) {
+            warn!(dep.log, "move refused: unknown target host",
+                  stage = stage, target_host = target_host);
+            return false;
+        }
+        let cur_host = tbl
+            .by_stage
+            .get(stage)
+            .map(|e| e.host.clone())
+            .or_else(|| {
+                halves
+                    .first()
+                    .and_then(|h| tbl.by_stage.get(h).map(|e| e.host.clone()))
+            })
+            .unwrap_or_else(|| cur_dep.stage.placement.clone());
+        if cur_host == target_host {
+            warn!(dep.log, "move refused: stage already on target host",
+                  stage = stage, target_host = target_host);
+            return false;
+        }
+        let next_ver = tbl
+            .by_stage
+            .get(stage)
+            .map_or(0, |e| e.version)
+            .saturating_add(1);
+        tbl.by_stage.insert(
+            stage.to_owned(),
+            PlacementEntry {
+                host: target_host.to_owned(),
+                version: next_ver,
+            },
+        );
+        for h in &halves {
+            let h_ver = tbl
+                .by_stage
+                .get(h)
+                .map_or(0, |e| e.version)
+                .saturating_add(1);
+            tbl.by_stage.insert(
+                h.clone(),
+                PlacementEntry {
+                    host: target_host.to_owned(),
+                    version: h_ver,
+                },
+            );
+        }
+    }
+    {
+        let mut stages = dep.stages.lock().expect("stage registry poisoned");
+        if let Some(rt) = stages.get_mut(stage) {
+            rt.deployment.stage.placement = target_host.to_owned();
+        }
+    }
+    let live = dep.live_of(stage);
+    info!(dep.log, "moved", stage = stage, target_host = target_host, replicas = live);
+    dep.record(stage, "move", live);
+    true
+}
+
 /// Contract `a -> b`. See the module docs for the protocol and why it stalls.
 fn do_fuse(dep: &Deployer, a: &str, b: &str) -> bool {
     use crate::config::FuseImpl;
-    if let Some(reason) = dep.config.fusion_illegal_reason(a, b) {
+    if let Some(reason) = dep.live_fusion_illegal_reason(a, b) {
         warn!(dep.log, "fuse refused: illegal edge contraction",
               a = a, b = b, reason = reason.as_str());
         return false;
@@ -1138,16 +2026,23 @@ fn do_fuse(dep: &Deployer, a: &str, b: &str) -> bool {
         return false;
     };
     let fuse_impl = dep.fuse_impl;
-    let composed_wasm = match fuse_impl {
-        FuseImpl::Chain => None,
-        FuseImpl::Composed => match dep.config.composed_wasm(a, b) {
-            Some(wasm) => Some(wasm),
-            None => {
-                warn!(dep.log, "fuse refused: no composed component for this pair; rebuild with `epico build`",
-                      a = a, b = b, fuse_impl = fuse_impl.as_str());
-                return false;
-            }
-        },
+    let any_stateful = a_dep.stage.is_stateful() || b_dep.stage.is_stateful();
+    let composed_wasm = if any_stateful {
+        // Stateful fusion always runs host-chained so the runtime mediates
+        // `StateManager` reads/commits between halves with zero guest copying.
+        None
+    } else {
+        match fuse_impl {
+            FuseImpl::Chain => None,
+            FuseImpl::Composed => match dep.config.composed_wasm(a, b) {
+                Some(wasm) => Some(wasm),
+                None => {
+                    warn!(dep.log, "fuse refused: no composed component for this pair; rebuild with `epico build`",
+                          a = a, b = b, fuse_impl = fuse_impl.as_str());
+                    return false;
+                }
+            },
+        }
     };
 
     // Respect live `ScalingTable` overrides when computing fused ceilings.
@@ -1161,8 +2056,11 @@ fn do_fuse(dep: &Deployer, a: &str, b: &str) -> bool {
     let r_ab = (dep.live_of(a) + dep.live_of(b)).clamp(1, max_ab);
 
     let name = fused_stage_name(a, b);
+    let pa = dep.placement_of(a);
+    let pb = dep.placement_of(b);
     let mut stage = a_dep.stage.clone();
     stage.name = name.clone();
+    stage.placement = pa.host.clone();
     stage.outputs = b_dep.stage.outputs.clone();
     stage.output = b_dep.stage.output.clone();
     stage.slo = a_dep.stage.slo.clone();
@@ -1172,9 +2070,18 @@ fn do_fuse(dep: &Deployer, a: &str, b: &str) -> bool {
         stage.slo.queue_up = Some(sc.queue_up);
     }
     stage.fused_from = vec![
-        FusedHalf { name: a_dep.stage.name.clone(), wasm: a_dep.stage.wasm.clone() },
-        FusedHalf { name: b_dep.stage.name.clone(), wasm: b_dep.stage.wasm.clone() },
+        FusedHalf {
+            name: a_dep.stage.name.clone(),
+            wasm: a_dep.stage.wasm.clone(),
+            state: a_dep.stage.state.clone(),
+        },
+        FusedHalf {
+            name: b_dep.stage.name.clone(),
+            wasm: b_dep.stage.wasm.clone(),
+            state: b_dep.stage.state.clone(),
+        },
     ];
+    stage.state = a_dep.stage.state.clone().or_else(|| b_dep.stage.state.clone());
     stage.composed_wasm = composed_wasm;
 
     let fused_dep = StageDeployment {
@@ -1195,6 +2102,48 @@ fn do_fuse(dep: &Deployer, a: &str, b: &str) -> bool {
     }
     let (fused_dep, _) = replacements.pop().expect("one prepared fusion replacement");
 
+    // ── Zero-STW Per-Shard Fluid Cutover (when both halves share ShardedEdge) ─
+    let out_allows_overlap = !b_dep
+        .out_edges
+        .iter()
+        .any(|e| matches!(e, EdgeOutSrc::Mesh { .. }));
+    if fluid_cutover_enabled()
+        && out_allows_overlap
+        && dep.live_of(a) > 0
+        && dep.live_of(b) > 0
+        && dep.has_fluid_pool_headroom(r_ab.saturating_mul(fused_dep.stage.instance_slots()))
+    {
+        if let (
+            EdgeInSrc::Sharded(edge_a),
+            EdgeInSrc::Sharded(edge_b),
+            Some(a_sched),
+            Some(b_sched),
+        ) = (
+            &a_dep.in_edge,
+            &b_dep.in_edge,
+            dep.shard_scheduler_of(a),
+            dep.shard_scheduler_of(b),
+        ) {
+            if edge_a.num_shards == edge_b.num_shards && edge_a.key_field == edge_b.key_field {
+                return do_fuse_fluid(
+                    dep,
+                    a,
+                    b,
+                    &name,
+                    fused_dep,
+                    r_ab,
+                    max_ab,
+                    fuse_impl,
+                    edge_a.clone(),
+                    edge_b.clone(),
+                    a_sched,
+                    b_sched,
+                );
+            }
+        }
+    }
+
+    // ── STW Protocol #1 fallback (stateless SPSC/MPMC or EPICO_FLUID_CUTOVER=0)
     // ── Step 1: quiesce `a`. ─────────────────────────────────────────────────
     let Some(a_rt) = retire_for_transaction(dep, a) else { return false };
 
@@ -1239,7 +2188,176 @@ fn do_fuse(dep: &Deployer, a: &str, b: &str) -> bool {
 
     info!(dep.log, "fused", a = a, b = b, stage = name.as_str(), r_ab = r_ab, max_ab = max_ab,
           fuse_impl = fuse_impl.as_str());
+    {
+        let mut tbl = dep.placements.lock().expect("placement table poisoned");
+        tbl.by_stage.insert(
+            name.clone(),
+            PlacementEntry {
+                host: pa.host,
+                version: pa.version.max(pb.version),
+            },
+        );
+    }
     dep.record(&name, "fuse", r_ab);
+    true
+}
+
+/// Zero-STW per-shard fluid fusion (`a -> b` => `a_b`).
+///
+/// Pre-warms `a_b` workers while `a` and `b` keep serving at full speed, then
+/// migrates shards `0..K-1` in small parallel waves:
+///   1. Release wave from `a` (waits 1 in-flight event on `a`)
+///   2. Drain ONLY that wave on `edge_b` (while `b` is still running)
+///   3. Release wave from `b` (proves `b` committed & sent its last event)
+///   4. Assign wave to pre-warmed `a_b` (syncing both logical `StateManager` epochs)
+/// Finally retires the now-0-shard `a` and `b` stages cleanly.
+#[allow(clippy::too_many_arguments)]
+fn do_fuse_fluid(
+    dep: &Deployer,
+    a: &str,
+    b: &str,
+    name: &str,
+    fused_dep: StageDeployment,
+    r_ab: usize,
+    max_ab: usize,
+    fuse_impl: crate::config::FuseImpl,
+    edge_a: Arc<crate::state::ShardedEdge>,
+    edge_b: Arc<crate::state::ShardedEdge>,
+    a_sched: Arc<Mutex<crate::state::ShardScheduler>>,
+    b_sched: Arc<Mutex<crate::state::ShardScheduler>>,
+) -> bool {
+    let _ctrl_guard = ControlPauseGuard::new(vec![edge_a.clone(), edge_b.clone()]);
+
+    // 1. Pre-warm replacement `a_b` workers in `FluidMode::Intake` while `a` & `b` keep running.
+    let t_warm = Instant::now();
+    if !dep.spawn_stage_with_mode(fused_dep, r_ab, crate::state::FluidMode::Intake) {
+        error!(dep.log, "fluid fuse could not reserve replacement identity", stage = name);
+        crate::telemetry::fail_run(
+            &dep.telemetry,
+            name,
+            "morph.replacement_reservation",
+            "fluid fused replacement identity could not be reserved",
+        );
+        return false;
+    }
+    if let Err(reason) = dep.wait_replacement_readiness(&[name], dep.transition_timeout) {
+        crate::telemetry::fail_run(&dep.telemetry, name, "morph.replacement_startup", reason);
+        return false;
+    }
+    let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+    let Some(ab_sched) = dep.shard_scheduler_of(name) else {
+        crate::telemetry::fail_run(
+            &dep.telemetry,
+            name,
+            "morph.fluid_scheduler",
+            "fused stage missing shard scheduler",
+        );
+        return false;
+    };
+
+    // 2. Freeze autonomous scaling on retiring halves during wave migration.
+    a_sched
+        .lock()
+        .expect("a shard scheduler poisoned")
+        .set_fluid_mode(crate::state::FluidMode::Retiring);
+    b_sched
+        .lock()
+        .expect("b shard scheduler poisoned")
+        .set_fluid_mode(crate::state::FluidMode::Retiring);
+
+    // 3. Progressive per-shard wave cutover (all non-wave shards keep flowing at 100%).
+    let k = edge_a.num_shards;
+    let wave_sz = fluid_wave_size().min(k);
+    let all_shards: Vec<usize> = (0..k).collect();
+    let t_cut = Instant::now();
+    for wave in all_shards.chunks(wave_sz) {
+        if !a_sched
+            .lock()
+            .expect("a shard scheduler poisoned")
+            .release_shards_external(wave)
+        {
+            crate::telemetry::fail_run(
+                &dep.telemetry,
+                name,
+                "morph.fluid_release_a",
+                format!("timed out releasing shard wave from {a}"),
+            );
+            return false;
+        }
+        if !edge_b.wait_shards_empty(wave, dep.transition_timeout) {
+            crate::telemetry::fail_run(
+                &dep.telemetry,
+                name,
+                "morph.fluid_drain_b",
+                format!("timed out draining shard wave on {a} -> {b}"),
+            );
+            return false;
+        }
+        if !b_sched
+            .lock()
+            .expect("b shard scheduler poisoned")
+            .release_shards_external(wave)
+        {
+            crate::telemetry::fail_run(
+                &dep.telemetry,
+                name,
+                "morph.fluid_release_b",
+                format!("timed out releasing shard wave from {b}"),
+            );
+            return false;
+        }
+        if !ab_sched
+            .lock()
+            .expect("ab shard scheduler poisoned")
+            .assign_shards_external(wave)
+        {
+            crate::telemetry::fail_run(
+                &dep.telemetry,
+                name,
+                "morph.fluid_assign_ab",
+                format!("failed assigning shard wave to {name}"),
+            );
+            return false;
+        }
+    }
+    let cutover_ms = t_cut.elapsed().as_secs_f64() * 1000.0;
+
+    // 4. Promote `a_b` to normal autonomous scaling and retire the now-0-shard halves.
+    ab_sched
+        .lock()
+        .expect("ab shard scheduler poisoned")
+        .finish_fluid_intake();
+
+    let Some(a_rt) = retire_for_transaction(dep, a) else { return false };
+    let Some(b_rt) = retire_for_transaction(dep, b) else { return false };
+    carry_eos_forward(dep, name, [Some(a_rt), Some(b_rt)]);
+
+    info!(
+        dep.log,
+        "fused (fluid zero-STW)",
+        a = a,
+        b = b,
+        stage = name,
+        r_ab = r_ab,
+        max_ab = max_ab,
+        fuse_impl = fuse_impl.as_str(),
+        wave_size = wave_sz,
+        warm_ms = format!("{:.3}", warm_ms),
+        cutover_ms = format!("{:.3}", cutover_ms),
+    );
+    {
+        let pa = dep.placement_of(a);
+        let pb = dep.placement_of(b);
+        let mut tbl = dep.placements.lock().expect("placement table poisoned");
+        tbl.by_stage.insert(
+            name.to_owned(),
+            PlacementEntry {
+                host: pa.host,
+                version: pa.version.max(pb.version),
+            },
+        );
+    }
+    dep.record(name, "fuse", r_ab);
     true
 }
 
@@ -1265,31 +2383,55 @@ fn do_split(dep: &Deployer, fused: &str) -> bool {
         return false;
     }
 
-    // Split sizes need no guessing in the general case — the fused worker's
-    // hops still time each half separately, so the observed tA:tB share is
-    // available offline. Live per-half timing is a later enabler, so until it
-    // exists the split allocates by the halves' declared ceilings, which is the
-    // same information the pipeline author used to size them.
-    let weights: Vec<usize> = halves.iter()
-        .map(|h| dep.templates[h].stage.slo.max_replicas.max(1))
+    // Prefer observed per-half service time (`total_ns / events`) from
+    // `TimingRegistry` when every half has prior samples, so splitting a fused
+    // stage gives the heavy half the bulk of the replicas instead of splitting
+    // 50/50 when halves share a uniform `max_replicas` ceiling. Fall back to
+    // declared `max_replicas` when any half has never run unfused.
+    let observed_weights: Option<Vec<u64>> = halves
+        .iter()
+        .map(|h| dep.timings.mean_total_ns(h))
         .collect();
-    let total_w: usize = weights.iter().sum();
+    let weights: Vec<u64> = observed_weights.unwrap_or_else(|| {
+        halves
+            .iter()
+            .map(|h| dep.templates[h].stage.slo.max_replicas.max(1) as u64)
+            .collect()
+    });
 
     let r_ab = dep.live_of(fused);
-    let mut allocated = 0usize;
+    let bounds: Vec<(usize, usize)> = halves
+        .iter()
+        .map(|h| {
+            let slo = &dep.templates[h].stage.slo;
+            (slo.min_replicas, slo.max_replicas)
+        })
+        .collect();
+    let initial_counts = allocate_split_replicas(r_ab, &weights, &bounds);
     let mut replacements: Vec<(StageDeployment, usize)> = Vec::with_capacity(halves.len());
-    for (i, half) in halves.iter().enumerate() {
+    for (half, initial) in halves.iter().zip(initial_counts) {
         let mut template = dep.templates[half].clone();
+        template.stage.placement = dep.placement_of(half).host;
         template.generation = dep.current_generation().saturating_add(1);
-        let want = if i + 1 == halves.len() {
-            r_ab.saturating_sub(allocated)
-        } else {
-            (r_ab * weights[i]) / total_w.max(1)
-        };
-        allocated += want;
-        let initial = want
-            .max(template.stage.slo.min_replicas)
-            .min(template.stage.slo.max_replicas);
+        let maybe_routes = dep
+            .route_overrides
+            .lock()
+            .expect("route_overrides poisoned")
+            .get(half)
+            .cloned();
+        if let Some(routes) = maybe_routes {
+            match dep.resolve_local_out_routes(&routes) {
+                Ok((out_edges, out_addrs)) => {
+                    template.out_edges = out_edges;
+                    template.stage.outputs = out_addrs.clone();
+                    template.stage.output = out_addrs.first().cloned();
+                }
+                Err(e) => {
+                    warn!(dep.log, "split route override failed", half = half, err = e);
+                    return false;
+                }
+            }
+        }
         replacements.push((template, initial));
     }
 
@@ -1300,6 +2442,38 @@ fn do_split(dep: &Deployer, fused: &str) -> bool {
         warn!(dep.log, "split preparation rejected",
               stage = fused, reason = reason.as_str());
         return false;
+    }
+
+    // ── Zero-STW Per-Shard Fluid Split (when halves share ShardedEdge) ───────
+    let out_allows_overlap = !fused_dep
+        .out_edges
+        .iter()
+        .any(|e| matches!(e, EdgeOutSrc::Mesh { .. }));
+    let total_rep_slots: usize = replacements
+        .iter()
+        .map(|(d, init)| init.max(&1).saturating_mul(d.stage.instance_slots()))
+        .sum();
+    if fluid_cutover_enabled()
+        && out_allows_overlap
+        && replacements.len() == 2
+        && dep.live_of(fused) > 0
+        && dep.has_fluid_pool_headroom(total_rep_slots)
+    {
+        if let (
+            EdgeInSrc::Sharded(edge_a),
+            EdgeInSrc::Sharded(edge_b),
+            Some(ab_sched),
+        ) = (
+            &replacements[0].0.in_edge,
+            &replacements[1].0.in_edge,
+            dep.shard_scheduler_of(fused),
+        ) {
+            if edge_a.num_shards == edge_b.num_shards && edge_a.key_field == edge_b.key_field {
+                let ea = edge_a.clone();
+                let eb = edge_b.clone();
+                return do_split_fluid(dep, fused, r_ab, replacements, ea, eb, ab_sched);
+            }
+        }
     }
 
     let Some(fused_rt) = retire_for_transaction(dep, fused) else { return false };
@@ -1333,6 +2507,144 @@ fn do_split(dep: &Deployer, fused: &str) -> bool {
     // fused stage's input edge, so that is where an upstream marker lands now.
     carry_eos_forward(dep, &halves[0], [Some(fused_rt), None]);
 
+    dep.record(fused, "split", r_ab);
+    true
+}
+
+/// Zero-STW per-shard fluid split (`a_b` => `a` + `b`).
+///
+/// Pre-warms both `a` and `b` in `FluidMode::Intake` while `a_b` keeps serving
+/// at full speed, then transfers shards `0..K-1` in small waves:
+///   1. Release wave from `a_b` (proves `a_b` finished, committed both halves, & sent downstream)
+///   2. Assign wave to `b` on `edge_b` first, then `a` on `edge_a`
+/// Finally promotes `a` and `b` to `FluidMode::Normal` and retires 0-shard `a_b`.
+fn do_split_fluid(
+    dep: &Deployer,
+    fused: &str,
+    r_ab: usize,
+    replacements: Vec<(StageDeployment, usize)>,
+    edge_a: Arc<crate::state::ShardedEdge>,
+    edge_b: Arc<crate::state::ShardedEdge>,
+    ab_sched: Arc<Mutex<crate::state::ShardScheduler>>,
+) -> bool {
+    let _ctrl_guard = ControlPauseGuard::new(vec![edge_a.clone(), edge_b.clone()]);
+    let mut half_names: Vec<String> = Vec::with_capacity(replacements.len());
+
+    // 1. Pre-warm both halves in `FluidMode::Intake` (at least 1 worker each).
+    let t_warm = Instant::now();
+    for (template, initial) in replacements {
+        let half = template.stage.name.clone();
+        let warm_n = initial.max(1).min(template.stage.slo.max_replicas.max(1));
+        if !dep.spawn_stage_with_mode(template, warm_n, crate::state::FluidMode::Intake) {
+            error!(dep.log, "fluid split could not reserve restored half", stage = half.as_str());
+            crate::telemetry::fail_run(
+                &dep.telemetry,
+                &half,
+                "morph.replacement_reservation",
+                "fluid split replacement identity could not be reserved",
+            );
+            return false;
+        }
+        info!(dep.log, "split half pre-warmed (fluid)", stage = half.as_str(), initial_replicas = warm_n);
+        half_names.push(half);
+    }
+    let name_refs: Vec<&str> = half_names.iter().map(String::as_str).collect();
+    if let Err(reason) = dep.wait_replacement_readiness(&name_refs, dep.transition_timeout) {
+        crate::telemetry::fail_run(&dep.telemetry, fused, "morph.replacement_startup", reason);
+        return false;
+    }
+    let warm_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+
+    let (Some(a_sched), Some(b_sched)) = (
+        dep.shard_scheduler_of(&half_names[0]),
+        dep.shard_scheduler_of(&half_names[1]),
+    ) else {
+        crate::telemetry::fail_run(
+            &dep.telemetry,
+            fused,
+            "morph.fluid_scheduler",
+            "split halves missing shard schedulers",
+        );
+        return false;
+    };
+
+    // 2. Freeze autonomous scaling on retiring fused stage.
+    ab_sched
+        .lock()
+        .expect("ab shard scheduler poisoned")
+        .set_fluid_mode(crate::state::FluidMode::Retiring);
+
+    // 3. Progressive per-shard wave cutover.
+    let k = edge_a.num_shards;
+    let wave_sz = fluid_wave_size().min(k);
+    let all_shards: Vec<usize> = (0..k).collect();
+    let t_cut = Instant::now();
+    for wave in all_shards.chunks(wave_sz) {
+        if !ab_sched
+            .lock()
+            .expect("ab shard scheduler poisoned")
+            .release_shards_external(wave)
+        {
+            crate::telemetry::fail_run(
+                &dep.telemetry,
+                fused,
+                "morph.fluid_release_ab",
+                format!("timed out releasing shard wave from {fused}"),
+            );
+            return false;
+        }
+        if !b_sched
+            .lock()
+            .expect("b shard scheduler poisoned")
+            .assign_shards_external(wave)
+        {
+            crate::telemetry::fail_run(
+                &dep.telemetry,
+                fused,
+                "morph.fluid_assign_b",
+                format!("failed assigning shard wave to {}", half_names[1]),
+            );
+            return false;
+        }
+        if !a_sched
+            .lock()
+            .expect("a shard scheduler poisoned")
+            .assign_shards_external(wave)
+        {
+            crate::telemetry::fail_run(
+                &dep.telemetry,
+                fused,
+                "morph.fluid_assign_a",
+                format!("failed assigning shard wave to {}", half_names[0]),
+            );
+            return false;
+        }
+    }
+    let cutover_ms = t_cut.elapsed().as_secs_f64() * 1000.0;
+
+    // 4. Promote both halves to normal autonomous mode and retire 0-shard `fused`.
+    a_sched
+        .lock()
+        .expect("a shard scheduler poisoned")
+        .finish_fluid_intake();
+    b_sched
+        .lock()
+        .expect("b shard scheduler poisoned")
+        .finish_fluid_intake();
+
+    let Some(fused_rt) = retire_for_transaction(dep, fused) else { return false };
+    carry_eos_forward(dep, &half_names[0], [Some(fused_rt), None]);
+
+    info!(
+        dep.log,
+        "split (fluid zero-STW)",
+        fused = fused,
+        a = half_names[0].as_str(),
+        b = half_names[1].as_str(),
+        wave_size = wave_sz,
+        warm_ms = format!("{:.3}", warm_ms),
+        cutover_ms = format!("{:.3}", cutover_ms),
+    );
     dep.record(fused, "split", r_ab);
     true
 }
@@ -1461,5 +2773,83 @@ pub(crate) fn run_schedule(
         if tx.send(dep.command(req)).is_err() {
             return; // actuator gone
         }
+    }
+}
+
+/// Partition `total` replicas across split halves proportionally to `weights`
+/// while respecting each half's `(min, max)` bounds and giving every half at
+/// least 1 replica whenever `total >= weights.len()` and `max >= 1`.
+fn allocate_split_replicas(
+    total: usize,
+    weights: &[u64],
+    bounds: &[(usize, usize)],
+) -> Vec<usize> {
+    let n = weights.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut alloc: Vec<usize> = bounds
+        .iter()
+        .map(|&(min_r, max_r)| {
+            let floor = if total >= n { min_r.max(1) } else { min_r };
+            floor.min(max_r)
+        })
+        .collect();
+    let used: usize = alloc.iter().sum();
+    let rem = total.saturating_sub(used);
+    let w_sum: f64 = weights.iter().map(|&w| w.max(1) as f64).sum();
+    let ideals: Vec<f64> = weights
+        .iter()
+        .map(|&w| (total as f64) * (w.max(1) as f64) / w_sum.max(1.0))
+        .collect();
+    for _ in 0..rem {
+        let best = (0..n)
+            .filter(|&i| alloc[i] < bounds[i].1)
+            .max_by(|&a, &b| {
+                let da = ideals[a] - alloc[a] as f64;
+                let db = ideals[b] - alloc[b] as f64;
+                da.total_cmp(&db).then_with(|| weights[a].cmp(&weights[b]))
+            });
+        let Some(idx) = best else { break };
+        alloc[idx] += 1;
+    }
+    alloc
+}
+
+#[cfg(test)]
+mod split_alloc_tests {
+    use super::allocate_split_replicas;
+
+    #[test]
+    fn proportional_by_work_time_gives_heavy_half_bulk_of_replicas() {
+        // parse ~10 us, calibrate ~215 us, both max=32, total=24 -> [1, 23]
+        assert_eq!(
+            allocate_split_replicas(24, &[10_000, 215_000], &[(0, 32), (0, 32)]),
+            vec![1, 23]
+        );
+    }
+
+    #[test]
+    fn equal_weights_split_evenly() {
+        assert_eq!(
+            allocate_split_replicas(24, &[32, 32], &[(0, 32), (0, 32)]),
+            vec![12, 12]
+        );
+    }
+
+    #[test]
+    fn respects_max_cap_and_redistributes_remainder() {
+        assert_eq!(
+            allocate_split_replicas(6, &[10_000, 215_000], &[(1, 8), (1, 4)]),
+            vec![2, 4]
+        );
+    }
+
+    #[test]
+    fn zero_total_respects_min() {
+        assert_eq!(
+            allocate_split_replicas(0, &[10_000, 215_000], &[(0, 32), (0, 32)]),
+            vec![0, 0]
+        );
     }
 }

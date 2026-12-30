@@ -46,24 +46,27 @@ const TIMING_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_mil
 /// each half re-arm its own epoch budget so isolation semantics stay faithful
 /// to the unfused pipeline.
 struct StageInstance {
-    store:        Store<HostState>,
-    process_fn:   Func,
-    param_types:  Vec<Type>,
-    result_types: Vec<Type>,
-    in_fields:    Vec<RecordField>,
-    out_fields:   Vec<RecordField>,
+    logical_name:    String,
+    state_key_field: Option<String>,
+    is_stateful:     bool,
+    store:           Store<HostState>,
+    process_fn:      Func,
+    param_types:     Vec<Type>,
+    result_types:    Vec<Type>,
+    in_fields:       Vec<RecordField>,
+    out_fields:      Vec<RecordField>,
     /// Telemetry label `logical_stage#replica`. The collector strips `#r` for
     /// per-stage aggregation, so a fused worker's halves keep showing up under
     /// their ORIGINAL logical names — the morph is visible in the data without
     /// any collector or summary change.
-    hop_label:    String,
+    hop_label:       String,
     /// The hops one call of this instance emits, in order. `[hop_label]` for
     /// an ordinary half; one label per logical half for a composed fused
     /// component, whose single call runs them all.
-    hop_labels:   Vec<String>,
+    hop_labels:      Vec<String>,
     /// Reused across events so the hot loop allocates nothing for results.
-    results:      Vec<Val>,
-    typed:        Option<Box<dyn crate::typed::PreparedDispatch>>,
+    results:         Vec<Val>,
+    typed:           Option<Box<dyn crate::typed::PreparedDispatch>>,
 }
 
 /// One call's post-call output: the lifted values. Its hop timestamps go
@@ -109,6 +112,35 @@ fn keep_host_benchmark_context(
     host_bench_val: &Val,
 ) -> (Val, Val) {
     (event_val, host_bench_val.clone())
+}
+
+fn state_bytes_to_val(bytes: Option<Vec<u8>>) -> Val {
+    match bytes {
+        None => Val::Option(None),
+        Some(v) => Val::Option(Some(Box::new(Val::List(
+            v.into_iter().map(Val::U8).collect(),
+        )))),
+    }
+}
+
+fn val_to_state_bytes(v: &Val) -> anyhow::Result<Option<Vec<u8>>> {
+    match v {
+        Val::Option(None) => Ok(None),
+        Val::Option(Some(inner)) => match inner.as_ref() {
+            Val::List(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        Val::U8(b) => out.push(*b),
+                        other => anyhow::bail!("expected u8 in state list, got {other:?}"),
+                    }
+                }
+                Ok(Some(out))
+            }
+            other => anyhow::bail!("expected list<u8> inside state option, got {other:?}"),
+        },
+        other => anyhow::bail!("expected option<list<u8>> for state result, got {other:?}"),
+    }
 }
 
 impl StageInstance {
@@ -164,6 +196,54 @@ impl StageInstance {
             bench_val,
             wasm_ns,
         })
+    }
+
+    /// Invoke a stateful half (`process-stateful`) passing `option<list<u8>>`
+    /// by value and lifting `(out_ev, out_bench, new_state)`.
+    fn call_stateful(
+        &mut self,
+        ev: Val,
+        bench: Val,
+        state: Option<Vec<u8>>,
+        hops: &mut Vec<(f64, f64)>,
+    ) -> anyhow::Result<(HalfOutput, Option<Vec<u8>>)> {
+        self.results.truncate(self.result_types.len());
+        self.store.set_epoch_deadline(crate::host::max_call_epoch_ticks());
+        self.store.data_mut().fuse_marks.clear();
+        let state_val = state_bytes_to_val(state);
+        let enter = epico_logger::wall_now();
+        let t0 = Instant::now();
+        self.process_fn
+            .call(&mut self.store, &[ev, bench, state_val], &mut self.results)?;
+        let (event_val, bench_val, new_state) =
+            match (self.results.first(), self.result_types.first()) {
+                (Some(Val::Tuple(elems)), Some(Type::Tuple(_))) if elems.len() >= 3 => {
+                    let ns = val_to_state_bytes(&elems[2])?;
+                    (elems[0].clone(), elems[1].clone(), ns)
+                }
+                other => anyhow::bail!(
+                    "process-stateful returned unexpected result shape: {:?}",
+                    other.0
+                ),
+            };
+        self.process_fn.post_return(&mut self.store)?;
+        let wasm_ns = t0.elapsed().as_nanos() as u64;
+        let exit = epico_logger::wall_now();
+        push_hop_windows(
+            hops,
+            self.hop_labels.len(),
+            enter,
+            exit,
+            &self.store.data().fuse_marks,
+        )?;
+        Ok((
+            HalfOutput {
+                event_val,
+                bench_val,
+                wasm_ns,
+            },
+            new_state,
+        ))
     }
 
     /// Output field layout for encoding. Some stages declare no distinct output
@@ -264,6 +344,7 @@ pub(crate) struct WorkerSpawnArgs<'a> {
     pub stage_stop: Arc<AtomicBool>,
     pub timing: Arc<StageTiming>,
     pub telemetry: Arc<std::sync::Mutex<crate::telemetry::RunTelemetry>>,
+    pub state_mgr: Arc<crate::state::StateManager>,
     pub log: Logger,
 }
 
@@ -287,6 +368,7 @@ pub(crate) fn spawn_worker(args: WorkerSpawnArgs<'_>) -> WorkerHandle {
     let stage_stop = args.stage_stop;
     let timing = args.timing;
     let telemetry = args.telemetry;
+    let state_mgr = args.state_mgr;
     let log = args.log;
     let handle = std::thread::spawn(move || {
         let mut startup_guard = WorkerStartupGuard::new(startup_clone);
@@ -307,6 +389,7 @@ pub(crate) fn spawn_worker(args: WorkerSpawnArgs<'_>) -> WorkerHandle {
             barrier,
             timing,
             telemetry,
+            state_mgr,
             log,
             &mut startup_guard,
         );
@@ -368,22 +451,22 @@ impl WorkerInput {
         Some(Bytes::from(first))
     }
 
-    fn next_event(
+    fn next_event_with_shard(
         &mut self,
         drain: &AtomicBool,
         stop: &AtomicBool,
         drain_to_empty: bool,
-    ) -> Option<Bytes> {
+    ) -> Option<(Bytes, Option<(usize, u64)>)> {
         match self {
             WorkerInput::Zmq { dealer, pending } => loop {
                 if drain.load(Ordering::Relaxed) {
                     if let Some(ev) = pending.pop_front() {
-                        return Some(ev);
+                        return Some((ev, None));
                     }
                     match dealer.recv_multipart(zmq::DONTWAIT) {
                         Ok(frames) => {
                             if let Some(first) = Self::unpack_frames(frames, pending) {
-                                return Some(first);
+                                return Some((first, None));
                             }
                             continue;
                         }
@@ -391,12 +474,12 @@ impl WorkerInput {
                     }
                 }
                 if let Some(ev) = pending.pop_front() {
-                    return Some(ev);
+                    return Some((ev, None));
                 }
                 match dealer.recv_multipart(0) {
                     Ok(frames) => {
                         if let Some(first) = Self::unpack_frames(frames, pending) {
-                            return Some(first);
+                            return Some((first, None));
                         }
                         continue;
                     }
@@ -404,7 +487,7 @@ impl WorkerInput {
                     Err(_) => return None,
                 }
             },
-            WorkerInput::Queue(edge) => edge.pop(drain, stop, drain_to_empty),
+            WorkerInput::Queue(edge) => edge.pop_with_shard(drain, stop, drain_to_empty),
         }
     }
 
@@ -560,6 +643,7 @@ fn run_wasm_worker(
     barrier: Arc<StageEosBarrier>,
     timing: Arc<StageTiming>,
     telemetry: Arc<std::sync::Mutex<crate::telemetry::RunTelemetry>>,
+    state_mgr: Arc<crate::state::StateManager>,
     log: Logger,
     startup: &mut WorkerStartupGuard,
 ) {
@@ -686,7 +770,14 @@ fn run_wasm_worker(
     let mut instantiate_acc_ms  = 0.0_f64;
     let mut chain: Vec<StageInstance> = Vec::with_capacity(chain_pres.len());
 
-    for (logical_name, instance_pre) in chain_pres.iter() {
+    for (half_idx, (logical_name, instance_pre)) in chain_pres.iter().enumerate() {
+        let half_state_spec = if stage.fused_from.is_empty() {
+            stage.state.as_ref()
+        } else {
+            stage.fused_from.get(half_idx).and_then(|h| h.state.as_ref())
+        };
+        let expect_stateful = half_state_spec.is_some();
+
         let host_state = HostState {
             table: ResourceTable::new(),
             wasi:  WasiCtxBuilder::new().build(),
@@ -723,10 +814,11 @@ fn run_wasm_worker(
         };
         instantiate_acc_ms += start_time.elapsed().as_secs_f64() * 1000.0 - t_inst0;
 
-        // ── Locate process-event ──────────────────────────────────────────────
+        // ── Locate process-stateful / process-event ──────────────────────────
         let component_ref = instance_pre.component();
         let mut func_ty_opt = None;
         let mut process_fn_opt: Option<Func> = None;
+        let mut exported_stateful = false;
 
         for iface_name in &[
             "epico:pipeline/process@0.1.0",
@@ -734,10 +826,19 @@ fn run_wasm_worker(
         ] {
             if let Some((_iface_item, iface_idx)) = component_ref.export_index(None, iface_name) {
                 if let Some((ComponentItem::ComponentFunc(ft), fn_idx)) =
+                    component_ref.export_index(Some(&iface_idx), "process-stateful")
+                {
+                    process_fn_opt = instance.get_func(&mut store, &fn_idx);
+                    func_ty_opt = Some(ft);
+                    exported_stateful = true;
+                    break;
+                }
+                if let Some((ComponentItem::ComponentFunc(ft), fn_idx)) =
                     component_ref.export_index(Some(&iface_idx), "process-event")
                 {
                     process_fn_opt = instance.get_func(&mut store, &fn_idx);
-                    func_ty_opt    = Some(ft);
+                    func_ty_opt = Some(ft);
+                    exported_stateful = false;
                     break;
                 }
             }
@@ -746,31 +847,44 @@ fn run_wasm_worker(
         let process_fn = match process_fn_opt {
             Some(f) => f,
             None    => {
-                error!(log, "no process-event export found", stage = logical_name);
-                fail("startup.export", format!("{logical_name}: no process-event export"));
+                error!(log, "no process-event or process-stateful export found", stage = logical_name);
+                fail("startup.export", format!("{logical_name}: no process export"));
                 return;
             }
         };
         let func_ty = match func_ty_opt {
             Some(t) => t,
             None    => {
-                error!(log, "could not introspect process-event type", stage = logical_name);
-                fail("startup.signature", format!("{logical_name}: missing process-event type"));
+                error!(log, "could not introspect process export type", stage = logical_name);
+                fail("startup.signature", format!("{logical_name}: missing process export type"));
                 return;
             }
         };
 
+        if expect_stateful != exported_stateful {
+            let msg = if expect_stateful {
+                format!("{logical_name}: YAML declares `state:` but component exports stateless `process-event`")
+            } else {
+                format!("{logical_name}: component exports `process-stateful` but YAML has no `state:` block")
+            };
+            error!(log, "statefulness mismatch between config and component",
+                   stage = logical_name, err = msg.as_str());
+            fail("startup.signature", msg);
+            return;
+        }
+
         let param_types:  Vec<Type> = func_ty.params().collect();
         let result_types: Vec<Type> = func_ty.results().collect();
 
-        if param_types.len() < 2 {
-            error!(log, "process-event has wrong param count",
+        let expected_params = if exported_stateful { 3 } else { 2 };
+        if param_types.len() < expected_params {
+            error!(log, "process export has wrong param count",
                   stage = logical_name,
-                  expected = "2",
+                  expected = expected_params,
                   got = param_types.len());
             fail(
                 "startup.signature",
-                format!("{logical_name}: expected 2 parameters, got {}", param_types.len()),
+                format!("{logical_name}: expected {expected_params} parameters, got {}", param_types.len()),
             );
             return;
         }
@@ -787,14 +901,8 @@ fn run_wasm_worker(
         // ABI is mandatory: failure to prepare it is a startup error, not a
         // reason to silently run through a different conversion path.
         //
-        // A host-CHAINED fused stage always runs dynamic: `PreparedDispatch::call`
-        // goes envelope→bytes in one shot and so cannot be chained. Comparing a
-        // typed unfused baseline against a dynamic chained arm would measure
-        // typed-vs-dynamic rather than unfused-vs-fused, so both arms must run
-        // with `EPICO_DYNAMIC_DISPATCH=1` for that comparison. A COMPOSED fused
-        // stage is one component with an ordinary signature, so it is typed
-        // whenever the agent registered its physical name.
-        let typed: Option<Box<dyn crate::typed::PreparedDispatch>> = if chained {
+        // A host-CHAINED fused stage or stateful stage always runs dynamic.
+        let typed: Option<Box<dyn crate::typed::PreparedDispatch>> = if chained || exported_stateful {
             None
         } else {
             let candidate = crate::typed::lookup(logical_name)
@@ -820,6 +928,9 @@ fn run_wasm_worker(
 
         let results = vec![Val::Bool(false); result_types.len()];
         chain.push(StageInstance {
+            logical_name: logical_name.clone(),
+            state_key_field: half_state_spec.map(|s| s.key_field.clone()),
+            is_stateful: exported_stateful,
             store,
             process_fn,
             param_types,
@@ -1007,7 +1118,7 @@ fn run_wasm_worker(
 
     'events: loop {
         let input_wait_t0 = Instant::now();
-        let event_owned = match worker_input.next_event(
+        let (event_owned, shard_ctx) = match worker_input.next_event_with_shard(
             &drain_flag,
             &stage_stop,
             barrier.is_finishing(),
@@ -1186,22 +1297,68 @@ fn run_wasm_worker(
         let mut wasm_ns: u64 = 0;
         let host_bench_val = bench_val;
         let mut carry: Option<(Val, Val)> = Some((ev_val, host_bench_val.clone()));
+        let mut pending_writes: Vec<(String, Vec<u8>, Option<Vec<u8>>)> = Vec::new();
         for half in chain.iter_mut() {
             let Some((ev, bench)) = carry.take() else { break };
-            match half.call(ev, bench, &mut hop_times) {
-                Ok(out) => {
-                    wasm_ns = wasm_ns.saturating_add(out.wasm_ns);
-                    carry = Some(keep_host_benchmark_context(
-                        out.event_val,
-                        out.bench_val,
-                        &host_bench_val,
-                    ));
-                }
-                Err(e) => {
-                    error!(log, "process-event call error",
-                           stage = half.hop_label.as_str(), err = e);
-                    fail("guest.dynamic", format!("{}: {e}", half.hop_label));
+            if half.is_stateful {
+                let Some((shard_id, owner_epoch)) = shard_ctx else {
+                    error!(log, "stateful stage invoked without sharded edge ownership",
+                           stage = half.hop_label.as_str());
+                    fail("state.ownership", format!("{}: missing shard ownership context", half.hop_label));
                     break;
+                };
+                let key_field = half.state_key_field.as_deref().unwrap_or_default();
+                let key_bytes = match crate::state::extract_key_from_val(&ev, key_field) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        error!(log, "stateful key extraction failed",
+                               stage = half.hop_label.as_str(), err = e);
+                        fail("state.key", format!("{}: {e}", half.hop_label));
+                        break;
+                    }
+                };
+                let old_state = match state_mgr.get(&half.logical_name, shard_id, owner_epoch, &key_bytes) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        error!(log, "stateful read failed",
+                               stage = half.hop_label.as_str(), err = e);
+                        fail("state.read", format!("{}: {e}", half.hop_label));
+                        break;
+                    }
+                };
+                match half.call_stateful(ev, bench, old_state, &mut hop_times) {
+                    Ok((out, new_state)) => {
+                        wasm_ns = wasm_ns.saturating_add(out.wasm_ns);
+                        pending_writes.push((half.logical_name.clone(), key_bytes, new_state));
+                        carry = Some(keep_host_benchmark_context(
+                            out.event_val,
+                            out.bench_val,
+                            &host_bench_val,
+                        ));
+                    }
+                    Err(e) => {
+                        error!(log, "process-stateful call error",
+                               stage = half.hop_label.as_str(), err = e);
+                        fail("guest.stateful", format!("{}: {e}", half.hop_label));
+                        break;
+                    }
+                }
+            } else {
+                match half.call(ev, bench, &mut hop_times) {
+                    Ok(out) => {
+                        wasm_ns = wasm_ns.saturating_add(out.wasm_ns);
+                        carry = Some(keep_host_benchmark_context(
+                            out.event_val,
+                            out.bench_val,
+                            &host_bench_val,
+                        ));
+                    }
+                    Err(e) => {
+                        error!(log, "process-event call error",
+                               stage = half.hop_label.as_str(), err = e);
+                        fail("guest.dynamic", format!("{}: {e}", half.hop_label));
+                        break;
+                    }
                 }
             }
         }
@@ -1209,6 +1366,19 @@ fn run_wasm_worker(
             worker_input.send_control(b"");
             break 'events;
         };
+        if !pending_writes.is_empty() {
+            let Some((shard_id, owner_epoch)) = shard_ctx else {
+                fail("state.ownership", "missing shard ownership context on commit".to_string());
+                worker_input.send_control(b"");
+                break 'events;
+            };
+            if let Err(e) = state_mgr.commit_batch(shard_id, owner_epoch, pending_writes) {
+                error!(log, "stateful commit failed", stage = stage.name, err = e);
+                fail("state.commit", e.to_string());
+                worker_input.send_control(b"");
+                break 'events;
+            }
+        }
 
         // Serialization timing starts BEFORE the encode, so the reported
         // serde_us covers parse AND serialize rather than parse alone.

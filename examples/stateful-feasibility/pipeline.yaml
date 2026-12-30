@@ -1,0 +1,128 @@
+# stateful-feasibility — 3-phase stateful feasibility-gap benchmark (M4 / Phase 2–4).
+#
+#   source (3-phase paced) -> maple [stateful, 8] -> ash [stateless, 12] -> elm [stateful, 8] -> sink [oracle]
+#
+# All 3 stages share 64-shard key partitioning on `sensor_id` (enforced by
+# `maple.state`, `elm.state`, and `fusible: [maple -> ash, ash -> elm]`), so
+# strict per-key FIFO ordering holds end-to-end across live scaling and
+# `fuse`/`split` morphs.
+#
+# Fixed 28-replica / 28-core budget (8 + 12 + 8 = 28):
+#   Phase 1: high rate,  2% anomaly -> elm-bound   (requires `fuse ash -> elm`)
+#   Phase 2: med rate,  80% anomaly -> maple-bound (requires `split ash_elm` + `fuse maple -> ash`)
+#   Phase 3: low rate,   2% anomaly -> off-peak    (cost/replica reclamation)
+
+package: epico:stateful_feasibility@1.0.0
+
+nodes:
+  - name: local
+    host: 127.0.0.1
+    force_tcp: false
+
+types:
+  reading:
+    sensor_id: string
+    key_seq:   u64
+    value:     f64
+    anomaly:   bool
+
+  maple_out:
+    sensor_id:   string
+    key_seq:     u64
+    value:       f64
+    anomaly:     bool
+    ema:         f64
+    anom_streak: u64
+
+  elm_out:
+    sensor_id:   string
+    key_seq:     u64
+    value:       f64
+    anomaly:     bool
+    ema:         f64
+    anom_streak: u64
+    mavg:        f64
+    count:       u64
+
+source:
+  placement: local
+  src: ./stages/source.rs
+
+sink:
+  placement: local
+  src: ./stages/sink.rs
+
+stages:
+  - name: maple
+    placement: local
+    in:  reading
+    out: maple_out
+    src: ./stages/maple.rs
+    state:
+      key_field: sensor_id
+      shards: 64
+      max_keys: 100000
+      max_bytes: 67108864
+      max_entry_bytes: 4096
+    scaling:
+      min: 1
+      max: 8
+      queue_up: 50
+      queue_down: 12
+      cooldown_up_s: 0.05
+      cooldown_down_s: 3.0
+
+  - name: ash
+    placement: local
+    in:  maple_out
+    out: maple_out
+    src: ./stages/ash.rs
+    scaling:
+      min: 1
+      max: 12
+      queue_up: 50
+      queue_down: 12
+      cooldown_up_s: 0.05
+      cooldown_down_s: 3.0
+
+  - name: elm
+    placement: local
+    in:  maple_out
+    out: elm_out
+    src: ./stages/elm.rs
+    state:
+      key_field: sensor_id
+      shards: 64
+      max_keys: 100000
+      max_bytes: 67108864
+      max_entry_bytes: 4096
+    scaling:
+      min: 1
+      max: 8
+      queue_up: 50
+      queue_down: 12
+      cooldown_up_s: 0.05
+      cooldown_down_s: 3.0
+
+edges:
+  - maple -> ash
+  - ash -> elm
+
+fusible:
+  - maple -> ash
+  - ash -> elm
+
+intents:
+  latency: { p99_ms: 100 }
+  budget:  { max_instances: 28, max_cores: 28 }
+
+deploy:
+  host: localhost
+  this_host: local
+  edge_impl: mpmc
+  source_format: binary
+  event_format: binary
+  compile_mode: aot
+  ingress_mode: inprocess
+  edge_cap: 16384
+  resource_sample_interval_ms: 1000

@@ -422,6 +422,22 @@ impl TimingRegistry {
         let stages = self.stages.lock().expect("timing registry poisoned");
         stages.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
+
+    /// Observed mean service time (`total_ns / events`) for `stage` if it has
+    /// processed at least one event. Entries persist after retirement, so a
+    /// `split` can size restored halves proportionally to their real work.
+    pub(crate) fn mean_total_ns(&self, stage: &str) -> Option<u64> {
+        let timing = {
+            let stages = self.stages.lock().expect("timing registry poisoned");
+            stages.get(stage).cloned()?
+        };
+        let events = timing.events.load(Ordering::Acquire);
+        if events == 0 {
+            return None;
+        }
+        let total_ns = timing.total_ns.load(Ordering::Relaxed);
+        Some((total_ns / events).max(1))
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

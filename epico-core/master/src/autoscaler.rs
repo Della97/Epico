@@ -225,7 +225,9 @@ fn output_backpressure(output_edges: &[EdgeOutSrc], expected_outputs: usize) -> 
     if output_edges.iter().any(EdgeOutSrc::is_backpressured) {
         return Some(true);
     }
-    if expected_outputs == 0 || output_edges.len() == expected_outputs {
+    if expected_outputs == 0
+        || (output_edges.len() == expected_outputs && output_edges.iter().all(EdgeOutSrc::is_some))
+    {
         Some(false)
     } else {
         None
@@ -501,6 +503,10 @@ pub(crate) fn run_autoscaler_loop(
     scaling: Arc<crate::scaling::ScalingParams>,
     // Shared live replica budget (`sum(live_replicas) <= limit`).
     budget: Arc<crate::scaling::ReplicaBudget>,
+    // Process-wide host state manager for stateful stages.
+    state_mgr: Arc<crate::state::StateManager>,
+    // Shared per-stage shard scheduler when `input_edge` is `Sharded`.
+    shard_sched: Option<Arc<Mutex<crate::state::ShardScheduler>>>,
 ) {
     let boot = scaling.snapshot();
     let startup_target = boot.min.max(initial_replicas.min(boot.max));
@@ -664,7 +670,9 @@ pub(crate) fn run_autoscaler_loop(
     };
 
     let needs_zmq_ctrl = !input_edge.is_some();
-    let needs_zmq_worker = !input_edge.is_some() || output_edges.len() < n_outputs;
+    let needs_zmq_worker = !input_edge.is_some()
+        || output_edges.len() < n_outputs
+        || output_edges.iter().any(|e| !e.is_some());
 
     let mut ctrl_client = if needs_zmq_ctrl {
         let zmq_ctx = zmq::Context::new();
@@ -718,9 +726,14 @@ pub(crate) fn run_autoscaler_loop(
     let mut warmup_target: usize = initial_replicas.min(boot.max);
     let mut has_pending_cs_backfill = false;
     let mut budget_guard = BudgetGuard::new(&budget);
+    let mut skip_sleep = false;
 
     loop {
-        std::thread::sleep(tick_period);
+        if skip_sleep {
+            skip_sleep = false;
+        } else {
+            std::thread::sleep(tick_period);
+        }
 
         let now = Instant::now();
         let elapsed_ms = now.saturating_duration_since(last_iter).as_millis() as u64;
@@ -773,6 +786,15 @@ pub(crate) fn run_autoscaler_loop(
                 }
                 // Reclaim only after join proves the old owner has completely
                 // terminated and dropped all queue handles.
+                if let Some(sched) = shard_sched.as_ref() {
+                    let reassign = !barrier.is_finishing()
+                        && !stop.load(Ordering::Acquire)
+                        && !crate::supervisor::SHUTDOWN.load(Ordering::Acquire);
+                    sched
+                        .lock()
+                        .expect("shard scheduler poisoned")
+                        .on_worker_exited(replica_idx, reassign);
+                }
                 free_indices.insert(replica_idx);
                 budget.release();
                 false
@@ -811,6 +833,9 @@ pub(crate) fn run_autoscaler_loop(
             stop.store(true, Ordering::Release);
         }
         if shutdown_requires_drain(stop.load(Ordering::Acquire), global_shutdown) {
+            if let Some(sched) = shard_sched.as_ref() {
+                sched.lock().expect("shard scheduler poisoned").release_all();
+            }
             for w in workers.iter() {
                 w.drain_flag.store(true, Ordering::Relaxed);
             }
@@ -965,7 +990,10 @@ pub(crate) fn run_autoscaler_loop(
         }
 
         if barrier.all_markers_seen() && !barrier.is_finishing() {
-            let dispatcher_empty = input_edge.is_some() || qd <= 0.0;
+            let sharded_has_unassigned_backlog =
+                matches!(input_edge, EdgeInSrc::Sharded(_)) && current == 0 && qd > 0.0;
+            let dispatcher_empty =
+                (input_edge.is_some() && !sharded_has_unassigned_backlog) || qd <= 0.0;
             if dispatcher_empty {
                 let (won, immediate_marker) = barrier.begin_finishing();
                 if won {
@@ -1020,9 +1048,29 @@ pub(crate) fn run_autoscaler_loop(
             continue;
         }
 
-        if current > max_rep {
+        let fluid_mode = shard_sched
+            .as_ref()
+            .map(|s| s.lock().expect("shard scheduler poisoned").fluid_mode())
+            .unwrap_or(crate::state::FluidMode::Normal);
+
+        // A retiring stage in a zero-STW fluid cutover is actively donating
+        // shards to its replacement; freeze autonomous worker churn until
+        // cutover finishes and `stop` tears it down cleanly.
+        if fluid_mode == crate::state::FluidMode::Retiring {
+            continue;
+        }
+
+        if current > max_rep && fluid_mode == crate::state::FluidMode::Normal {
             let mut newly_drained = 0usize;
             for w in workers.iter().take(current - max_rep) {
+                if !w.drain_flag.load(Ordering::Relaxed) {
+                    if let Some(sched) = shard_sched.as_ref() {
+                        let _ = sched
+                            .lock()
+                            .expect("shard scheduler poisoned")
+                            .on_worker_retiring(w.replica_idx);
+                    }
+                }
                 if !w.drain_flag.swap(true, Ordering::Relaxed) {
                     newly_drained += 1;
                 }
@@ -1061,23 +1109,57 @@ pub(crate) fn run_autoscaler_loop(
 
         // Unified spawn trigger: cold-start, below-floor, or sustained scale-up.
         let spawn_floor = min_rep.max(warmup_target);
-        let spawn_reason: Option<&'static str> = if current == 0 && qd > 0.0 && current < max_rep {
-            Some("cold_start")
-        } else if current < spawn_floor {
+        let spawn_reason: Option<&'static str> = if current < spawn_floor {
             Some("below_floor")
+        } else if fluid_mode != crate::state::FluidMode::Normal {
+            None
+        } else if current == 0 && qd > 0.0 && current < max_rep {
+            Some("cold_start")
         } else if votes.up_ms >= cooldown_up_ms
             && ms_since_spawn >= SPAWN_SETTLE_MS
             && current < max_rep
         {
-            Some("scale_up")
+            if shard_sched
+                .as_ref()
+                .is_some_and(|s| s.lock().expect("shard scheduler poisoned").is_single_shard_bottleneck())
+            {
+                let due = last_slo_warn
+                    .map(|t| now.saturating_duration_since(t) >= SLO_WARN_INTERVAL)
+                    .unwrap_or(true);
+                if due {
+                    last_slo_warn = Some(now);
+                    warn!(
+                        log,
+                        "scale up suppressed: single-shard hot-key bottleneck",
+                        stage = stage.name,
+                        qd = format!("{:.0}", qd),
+                        current = current
+                    );
+                }
+                votes.up_ms = 0;
+                None
+            } else {
+                Some("scale_up")
+            }
         } else {
             None
         };
 
         if let Some(reason) = spawn_reason {
-            let is_cold = reason == "cold_start" || current == 0;
-            if !budget.try_acquire(is_cold) {
-                if reason == "scale_up" {
+            let acquire_kind = if fluid_mode == crate::state::FluidMode::Intake && reason == "below_floor" {
+                crate::scaling::AcquireKind::FluidCutover
+            } else if reason == "cold_start" || current == 0 {
+                crate::scaling::AcquireKind::ColdStart
+            } else if reason == "below_floor" {
+                crate::scaling::AcquireKind::Floor
+            } else {
+                crate::scaling::AcquireKind::ScaleUp
+            };
+            if !budget.try_acquire(acquire_kind) {
+                if acquire_kind == crate::scaling::AcquireKind::ScaleUp && budget.morph_in_flight() {
+                    continue;
+                }
+                if reason == "scale_up" || reason == "below_floor" {
                     budget_guard.set_starved(true);
                 }
                 let due = last_slo_warn
@@ -1153,6 +1235,9 @@ pub(crate) fn run_autoscaler_loop(
                     break;
                 }
             };
+            let sharded_cid = worker_input
+                .as_ref()
+                .and_then(|edge| edge.sharded_consumer_id());
             workers.push(spawn_worker(WorkerSpawnArgs {
                 stage: &stage,
                 replica_idx,
@@ -1169,8 +1254,20 @@ pub(crate) fn run_autoscaler_loop(
                 stage_stop: stop.clone(),
                 timing: timing.clone(),
                 telemetry: telemetry.clone(),
+                state_mgr: state_mgr.clone(),
                 log: log.with_component(&format!("worker/{}", stage.name)),
             }));
+            if let (Some(sched), Some(cid)) = (shard_sched.as_ref(), sharded_cid) {
+                sched
+                    .lock()
+                    .expect("shard scheduler poisoned")
+                    .on_worker_spawned(replica_idx, cid);
+            }
+            if reason == "below_floor" && workers.len() < spawn_floor {
+                // Burst-spawn floor/warmup replicas back to back without
+                // sleeping 1 ms per replica.
+                skip_sleep = true;
+            }
             if reason == "cold_start" {
                 if let Ok(mut tel) = telemetry.lock() {
                     tel.push_scaling_event(ScalingEvent {
@@ -1211,14 +1308,23 @@ pub(crate) fn run_autoscaler_loop(
         if yield_candidate {
             yield_ms = yield_ms.saturating_add(elapsed_ms);
         } else {
-            yield_ms = 0;
+            yield_ms = yield_ms.saturating_sub(elapsed_ms);
         }
 
-        if (votes.down_ms >= cooldown_down_ms || yield_ms >= YIELD_COOLDOWN_MS) && current > min_rep {
+        if fluid_mode == crate::state::FluidMode::Normal
+            && (votes.down_ms >= cooldown_down_ms || yield_ms >= YIELD_COOLDOWN_MS)
+            && current > min_rep
+        {
             let yield_reason = yield_ms >= YIELD_COOLDOWN_MS && votes.down_ms < cooldown_down_ms;
             let mut drained = false;
             for w in workers.iter() {
                 if !w.drain_flag.load(Ordering::Relaxed) {
+                    if let Some(sched) = shard_sched.as_ref() {
+                        let _ = sched
+                            .lock()
+                            .expect("shard scheduler poisoned")
+                            .on_worker_retiring(w.replica_idx);
+                    }
                     w.drain_flag.store(true, Ordering::Relaxed);
                     drained = true;
                     break;
@@ -1316,6 +1422,9 @@ pub(crate) fn run_autoscaler_loop(
     }
 
     // Error-exit cleanup: never orphan live worker threads or queue handles.
+    if let Some(sched) = shard_sched.as_ref() {
+        sched.lock().expect("shard scheduler poisoned").release_all();
+    }
     stop.store(true, Ordering::Release);
     for w in workers.iter() {
         w.drain_flag.store(true, Ordering::Relaxed);

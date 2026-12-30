@@ -3,6 +3,7 @@
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 mod build;
 mod codegen;
@@ -86,6 +87,42 @@ enum Commands {
         #[arg(long)]
         raw_logs: bool,
     },
+    /// Launch a multi-node distributed cluster (1 Coordinator + N Worker Node
+    /// OS processes connected over ZMQ TCP + Worker RPC, with optional dual agents).
+    Cluster {
+        #[arg(short, long, default_value = "pipeline.yaml")]
+        config: PathBuf,
+        #[arg(long)]
+        project_root: Option<PathBuf>,
+        #[arg(long, default_value = "logs")]
+        log_dir: PathBuf,
+        #[arg(long)]
+        aot: bool,
+        #[arg(long)]
+        jit: bool,
+        #[arg(long)]
+        no_build: bool,
+        #[arg(long)]
+        no_cold_start_opt: bool,
+        #[arg(long)]
+        raw_logs: bool,
+        /// Comma-separated host names (first = coordinator, rest = worker nodes).
+        /// Defaults to the `nodes:` list declared in `pipeline.yaml`.
+        #[arg(long)]
+        nodes: Option<String>,
+        /// Optional `stage=host,...` initial placement overrides.
+        #[arg(long)]
+        placements: Option<String>,
+        /// TCP Control API bind address on the Coordinator.
+        #[arg(long, default_value = "127.0.0.1:0")]
+        control_tcp: String,
+        /// Automatically launch detached Logical + Physical Agents (`dual/run_both.py`).
+        #[arg(long)]
+        with_agents: bool,
+        /// Optional per-host max replica slots (`node-1:8,node-2:8`) for Physical Agent.
+        #[arg(long)]
+        host_caps: Option<String>,
+    },
     /// Generate stage crates + validate components.
     Validate {
         #[arg(short, long, default_value = "pipeline.yaml")]
@@ -114,13 +151,20 @@ enum Commands {
         #[arg(long, hide = true)]
         cold_start_opt: bool,
     },
-    /// Talk to a running pipeline's control socket (one JSON line per call).
+    /// Talk to a running pipeline's control socket or TCP control endpoint.
     /// With no subcommand: a live screen of the pipeline and the fuse agent.
     Ctl {
         /// Run directory holding control.sock. Defaults to $EPICO_RUN_DIR,
         /// then the newest logs/run_* under the current directory.
         #[arg(long, global = true)]
         run_dir: Option<PathBuf>,
+        /// TCP control endpoint (`host:port`). Overrides `--run-dir` socket;
+        /// defaults to `$EPICO_CONTROL_ADDR` when set.
+        #[arg(long, global = true)]
+        addr: Option<String>,
+        /// Optional bearer token for TCP control endpoints (`$EPICO_CONTROL_TOKEN`).
+        #[arg(long, global = true)]
+        token: Option<String>,
         #[command(subcommand)]
         cmd: Option<ctl::CtlCmd>,
     },
@@ -140,6 +184,35 @@ fn main() -> Result<()> {
         Commands::Run { config, project_root, log_dir, aot, jit, no_build, no_cold_start_opt, raw_logs } =>
             cmd_run(&config, project_root.as_deref(), &log_dir, aot, jit, no_build,
                     !no_cold_start_opt, raw_logs),
+        Commands::Cluster {
+            config,
+            project_root,
+            log_dir,
+            aot,
+            jit,
+            no_build,
+            no_cold_start_opt,
+            raw_logs,
+            nodes,
+            placements,
+            control_tcp,
+            with_agents,
+            host_caps,
+        } => cmd_cluster(
+            &config,
+            project_root.as_deref(),
+            &log_dir,
+            aot,
+            jit,
+            no_build,
+            !no_cold_start_opt,
+            raw_logs,
+            nodes.as_deref(),
+            placements.as_deref(),
+            &control_tcp,
+            with_agents,
+            host_caps.as_deref(),
+        ),
         Commands::Validate { config, project_root } =>
             cmd_validate(&config, project_root.as_deref()),
         Commands::Clean { config, project_root } =>
@@ -152,7 +225,9 @@ fn main() -> Result<()> {
             }
             cmd_bootstrap(project_root.as_deref(), !no_cold_start_opt)
         }
-        Commands::Ctl { run_dir, cmd } => std::process::exit(ctl::run(run_dir, cmd)),
+        Commands::Ctl { run_dir, addr, token, cmd } => {
+            std::process::exit(ctl::run(run_dir, addr, token, cmd))
+        }
         Commands::Optimizer { args } => std::process::exit(cmd_optimizer(&args)),
     }
 }
@@ -514,8 +589,12 @@ fn archive_provenance(
     let files = provenance_for_files(&borrowed_files)?;
 
     let override_names = [
+        "EPICO_ADVERTISE_HOST",
         "EPICO_AUTOSCALER_IDLE_TICK_MS",
         "EPICO_AUTOSCALER_TICK_MS",
+        "EPICO_CLUSTER_WORKERS",
+        "EPICO_CONTROL_STRICT_ROLE",
+        "EPICO_CONTROL_TCP",
         "EPICO_DYNAMIC_DISPATCH",
         "EPICO_EDGE_CAP",
         "EPICO_EDGE_IMPL",
@@ -524,6 +603,7 @@ fn archive_provenance(
         "EPICO_EVENT_BUDGET_MS",
         "EPICO_FUSE_IMPL",
         "EPICO_INIT_BUDGET_MS",
+        "EPICO_INITIAL_PLACEMENTS",
         "EPICO_INPROC_EDGES",
         "EPICO_INPROC_INGRESS",
         "EPICO_NATIVE_STAGE",
@@ -535,6 +615,9 @@ fn archive_provenance(
         "EPICO_SOURCE_SECONDS",
         "EPICO_SOURCE_THREADS",
         "EPICO_SPSC_RING_CAP",
+        "EPICO_THIS_HOST",
+        "EPICO_VIRTUAL_HOSTS",
+        "EPICO_WORKER_RPC_BIND",
     ];
     let runtime_overrides = override_names
         .iter()
@@ -728,6 +811,307 @@ fn cmd_run(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn cmd_cluster(
+    config_path: &Path,
+    project_root: Option<&Path>,
+    log_dir: &Path,
+    aot: bool,
+    jit: bool,
+    no_build: bool,
+    cold_start_opt: bool,
+    raw_logs: bool,
+    nodes_override: Option<&str>,
+    placements_override: Option<&str>,
+    control_tcp: &str,
+    with_agents: bool,
+    host_caps: Option<&str>,
+) -> Result<()> {
+    if aot && jit {
+        anyhow::bail!("--aot and --jit are mutually exclusive");
+    }
+    let compile_mode: Option<&str> = if aot {
+        Some("aot")
+    } else if jit {
+        Some("jit")
+    } else {
+        None
+    };
+    let (spec, root) = load_and_resolve(config_path, project_root)?;
+    let output_dir = root.join("target").join("epico");
+
+    let mut out = codegen::generate(&spec, &root, &output_dir, compile_mode, cold_start_opt)?;
+    if out.needs_build && !no_build {
+        let artifacts = build::build_stages(&out.workspace_manifest)?;
+        codegen::apply_compiled_stage_artifacts(&mut out, &spec, &artifacts, compile_mode)?;
+    } else if no_build {
+        if out.needs_build {
+            codegen::reuse_compiled_stage_artifacts(&mut out, &spec, compile_mode)?;
+        }
+        let missing: Vec<_> = out
+            .wasm_by_stage
+            .iter()
+            .filter(|(_, p)| !p.exists())
+            .map(|(s, _)| s.clone())
+            .collect();
+        if !missing.is_empty() {
+            bail!(
+                "--no-build but wasm is missing for stage(s): {}. Run once without --no-build.",
+                missing.join(", ")
+            );
+        }
+    }
+
+    let composed_report = compose::compose_fused_stages(&out.fused, &out.wasm_by_stage)?;
+    if aot {
+        build::aot_compile_stages(
+            &out.runtime_components(),
+            &engine_settings_for(&spec, cold_start_opt),
+        )?;
+    } else {
+        build::remove_aot_artifacts(&out.runtime_components())?;
+    }
+    print_component_validation(validate_generated_components(&out, &spec)?);
+    print_component_validation(composed_report);
+
+    let dispatcher = build::build_dispatcher(&root)?;
+    let source_binary = match spec.source.as_ref() {
+        Some(source) if source.kind == "loadgen" => Some(build::build_loadgen(&root)?),
+        _ => None,
+    };
+    let agent = match &out.agent_manifest {
+        Some(manifest) => build::build_agent(manifest)?,
+        None => build::bootstrap_runtime(&root, cold_start_opt)?.master,
+    };
+
+    // Resolve cluster host roster: [coordinator_host, worker_1, worker_2, ...].
+    let host_names: Vec<String> = match nodes_override {
+        Some(raw) => raw
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        None => {
+            let mut names = vec![spec.this_host.clone()];
+            for n in &spec.nodes {
+                if !names.contains(&n.name) {
+                    names.push(n.name.clone());
+                }
+            }
+            names
+        }
+    };
+    if host_names.len() < 2 {
+        bail!(
+            "epico cluster requires at least 2 hosts (got {:?}); pass --nodes node-1,node-2 or declare multiple `nodes:` in pipeline.yaml",
+            host_names
+        );
+    }
+    let coord_host = host_names[0].clone();
+    let worker_hosts = &host_names[1..];
+
+    let log_dir_abs = std::env::current_dir()
+        .unwrap_or_else(|_| root.clone())
+        .join(log_dir);
+    let run_dir = epico_logger::reserve_run_dir(&log_dir_abs)
+        .with_context(|| format!("reserving run directory under {}", log_dir_abs.display()))?;
+    archive_config(config_path, &out.runtime_yaml, &run_dir)?;
+    archive_provenance(
+        &root,
+        config_path,
+        &out,
+        &spec,
+        &run_dir,
+        compile_mode.unwrap_or("startup"),
+        cold_start_opt,
+        &agent,
+        &dispatcher,
+        source_binary.as_deref(),
+    )?;
+
+    println!(
+        "==> Cluster run directory: {} (coordinator={}, workers={})",
+        run_dir.display(),
+        coord_host,
+        worker_hosts.join(",")
+    );
+
+    // 1. Spawn real OS processes for each remote Worker Node.
+    let mut worker_children: Vec<(String, std::process::Child)> =
+        Vec::with_capacity(worker_hosts.len());
+    let mut worker_endpoints: Vec<String> = Vec::with_capacity(worker_hosts.len());
+    for wh in worker_hosts {
+        let w_dir = run_dir.join(format!("worker_{wh}"));
+        std::fs::create_dir_all(&w_dir)?;
+        let w_ready = w_dir.join(".ready");
+        let w_rpc_file = w_dir.join("worker.rpc");
+        let w_log = std::fs::File::create(w_dir.join("worker.log"))?;
+        let w_log_err = w_log.try_clone()?;
+
+        let mut cmd = std::process::Command::new(&agent);
+        cmd.arg(&out.runtime_yaml)
+            .arg("--launch-dispatchers=false")
+            .arg("--log-dir")
+            .arg(&w_dir)
+            .arg("--ready-file")
+            .arg(&w_ready)
+            .env(epico_logger::RUN_DIR_ENV, &w_dir)
+            .env("EPICO_THIS_HOST", wh)
+            .env("EPICO_WORKER_RPC_BIND", "127.0.0.1:0")
+            .stdout(w_log)
+            .stderr(w_log_err);
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("spawning cluster worker {wh:?}"))?;
+        worker_children.push((wh.clone(), child));
+
+        let t0 = Instant::now();
+        let rpc_addr = loop {
+            if w_ready.exists() && w_rpc_file.is_file() {
+                if let Ok(txt) = std::fs::read_to_string(&w_rpc_file) {
+                    let trimmed = txt.trim().to_owned();
+                    if !trimmed.is_empty() {
+                        break trimmed;
+                    }
+                }
+            }
+            if t0.elapsed() > Duration::from_secs(15) {
+                for (_, mut c) in worker_children {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                bail!("cluster worker {wh:?} did not publish worker.rpc within 15 s");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        println!("==> Worker node {wh} ready at {rpc_addr}");
+        worker_endpoints.push(format!("{wh}={rpc_addr}"));
+    }
+
+    // 2. Export Coordinator environment so `run_supervised` launches the Coordinator.
+    std::env::set_var(epico_logger::RUN_DIR_ENV, &run_dir);
+    std::env::set_var("EPICO_THIS_HOST", &coord_host);
+    std::env::set_var("EPICO_CLUSTER_WORKERS", worker_endpoints.join(","));
+    if !control_tcp.trim().is_empty() {
+        std::env::set_var("EPICO_CONTROL_TCP", control_tcp.trim());
+    }
+    if let Some(pl) = placements_override.filter(|s| !s.trim().is_empty()) {
+        std::env::set_var("EPICO_INITIAL_PLACEMENTS", pl.trim());
+    }
+
+    // 3. Optionally spawn detached Logical + Physical Agents once `control.tcp` appears.
+    let mut dual_agents_child: Option<std::process::Child> = None;
+    if with_agents {
+        let dual_script = root.join("epico-optimizer/dual/run_both.py");
+        if !dual_script.is_file() {
+            for (_, mut c) in worker_children {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            bail!("--with-agents could not find {}", dual_script.display());
+        }
+        let mut acmd = std::process::Command::new("python3");
+        acmd.arg(&dual_script)
+            .arg("--run-dir")
+            .arg(&run_dir)
+            .arg("--hint-bus")
+            .arg("udp");
+        if let Some(caps) = host_caps.filter(|s| !s.trim().is_empty()) {
+            acmd.arg("--host-caps").arg(caps);
+        }
+        if !raw_logs {
+            let alog = std::fs::File::create(run_dir.join("dual_agents_stdout.log"))?;
+            let alog_err = alog.try_clone()?;
+            acmd.stdout(alog).stderr(alog_err);
+        }
+        dual_agents_child = Some(acmd.spawn().context("spawning dual/run_both.py")?);
+    }
+
+    let live_ui = {
+        #[cfg(unix)]
+        {
+            use std::io::IsTerminal;
+            !raw_logs && std::io::stdout().is_terminal() && std::io::stdin().is_terminal()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    };
+    let source_gen_active = std::env::var("EPICO_SOURCE_GEN")
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    let source_opt = if source_gen_active {
+        None
+    } else {
+        match &spec.source {
+            Some(src) => Some((
+                src,
+                source_binary
+                    .as_deref()
+                    .context("loadgen source binary was not resolved")?,
+            )),
+            None => None,
+        }
+    };
+
+    let run_res = run_supervised(
+        &agent,
+        &out.runtime_yaml,
+        &dispatcher,
+        &run_dir,
+        source_opt,
+        live_ui,
+    );
+
+    if let Some(mut ac) = dual_agents_child {
+        let _ = ac.terminate_or_kill();
+    }
+    for (_, mut wc) in worker_children {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(Some(_)) = wc.try_wait() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = wc.kill();
+                let _ = wc.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    run_res
+}
+
+trait ChildCleanupExt {
+    fn terminate_or_kill(&mut self) -> std::io::Result<()>;
+}
+
+impl ChildCleanupExt for std::process::Child {
+    fn terminate_or_kill(&mut self) -> std::io::Result<()> {
+        if self.try_wait()?.is_some() {
+            return Ok(());
+        }
+        #[cfg(unix)]
+        unsafe {
+            let _ = libc::kill(self.id() as libc::pid_t, libc::SIGTERM);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if self.try_wait()?.is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = self.kill();
+        let _ = self.wait();
+        Ok(())
+    }
+}
+
 fn engine_settings_for(
     spec: &config::PipelineSpec,
     cold_start_opt: bool,
@@ -735,7 +1119,6 @@ fn engine_settings_for(
     let maximums = spec
         .stages
         .iter()
-        .filter(|s| s.placement == spec.this_host)
         .map(|stage| (stage.name.as_str(), stage.scaling.max_replicas))
         .collect::<std::collections::HashMap<_, _>>();
     let stage_max_sum = maximums.values().copied().sum::<usize>();

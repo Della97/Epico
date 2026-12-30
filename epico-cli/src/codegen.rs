@@ -165,6 +165,12 @@ pub fn generate(
                 })
             };
             let (stage_a, stage_b) = (stage_of(a)?, stage_of(b)?);
+            // Stateful pairs use host-chained `WorkerChain` execution so the
+            // host can read and atomically commit per-half state between calls
+            // rather than opaque wac component composition.
+            if stage_a.state.is_some() || stage_b.state.is_some() {
+                continue;
+            }
             let crate_name = glue_crate_name(a, b);
             let crate_dir = fused_root.join(&crate_name);
             scaffold_glue_crate(&crate_dir, stage_a, stage_b, &spec.types, &wit_src)
@@ -916,13 +922,18 @@ fn make_typed_stage_wit(
     wit.push_str("}\n\n");
 
     wit.push_str("interface process {\n");
+    let fn_sig = if stage.state.is_some() {
+        format!(
+            "    process-stateful: func(ev: {in_wit_name}, bench: bench-ctx, state: option<list<u8>>) -> tuple<{out_wit_name}, bench-ctx, option<list<u8>>>;\n"
+        )
+    } else {
+        format!(
+            "    process-event: func(ev: {in_wit_name}, bench: bench-ctx) -> tuple<{out_wit_name}, bench-ctx>;\n"
+        )
+    };
     if stage.input_type == stage.output_type {
         wit.push_str(&format!(
             "    use types.{{{}, bench-ctx}};\n",
-            in_wit_name
-        ));
-        wit.push_str(&format!(
-            "    process-event: func(ev: {0}, bench: bench-ctx) -> tuple<{0}, bench-ctx>;\n",
             in_wit_name
         ));
     } else {
@@ -930,11 +941,8 @@ fn make_typed_stage_wit(
             "    use types.{{{}, {}, bench-ctx}};\n",
             in_wit_name, out_wit_name
         ));
-        wit.push_str(&format!(
-            "    process-event: func(ev: {}, bench: bench-ctx) -> tuple<{}, bench-ctx>;\n",
-            in_wit_name, out_wit_name
-        ));
     }
+    wit.push_str(&fn_sig);
     wit.push_str("}\n\n");
 
     wit.push_str("world stage {\n    export process;\n}\n");
@@ -980,7 +988,7 @@ fn emit_typed_dispatch(
          // Typed dispatch: concrete host-side mirrors of this pipeline's WIT\n\
          // records. Field order matches the generated WIT (TypeDef BTreeMap\n\
          // order); component names are the kebab-case WIT field names.\n\n\
-         #![allow(dead_code)]\n\n\
+         #![allow(dead_code, unused_imports, unused_mut)]\n\n\
          use std::collections::HashMap;\n\
          use std::sync::Arc;\n\
          use epico_master::typed::{\n\
@@ -1062,6 +1070,7 @@ fn emit_typed_dispatch(
     );
     for st in stages {
         if legacy(st)
+            || st.state.is_some()
             || !types.contains_key(&st.input_type)
             || !types.contains_key(&st.output_type)
         {
@@ -1086,6 +1095,8 @@ fn emit_typed_dispatch(
         };
         if legacy(sa)
             || legacy(sb)
+            || sa.state.is_some()
+            || sb.state.is_some()
             || !types.contains_key(&sa.input_type)
             || !types.contains_key(&sb.output_type)
         {
@@ -1599,6 +1610,7 @@ fn write_runtime_yaml(
             placement: stage.placement.clone(),
             fused_from: Vec::new(),
             composed_wasm: None,
+            state: stage.state.clone(),
         });
     }
 
@@ -1609,6 +1621,11 @@ fn write_runtime_yaml(
     let fused_components: Vec<FusedComponent> = spec
         .fusible
         .iter()
+        .filter(|(a, b)| {
+            let sa = spec.stages.iter().find(|s| &s.name == a);
+            let sb = spec.stages.iter().find(|s| &s.name == b);
+            !sa.is_some_and(|s| s.state.is_some()) && !sb.is_some_and(|s| s.state.is_some())
+        })
         .map(|(a, b)| FusedComponent {
             a: a.clone(),
             b: b.clone(),
@@ -1647,6 +1664,15 @@ fn write_runtime_yaml(
     let runtime_cfg = RuntimeConfig {
         pipeline,
         dispatchers,
+        nodes: spec
+            .nodes
+            .iter()
+            .map(|n| epico_engine::spec::NodeEndpointSpec {
+                name: n.name.clone(),
+                host: n.host.clone(),
+                force_tcp: n.force_tcp,
+            })
+            .collect(),
         edges: spec
             .edges
             .iter()

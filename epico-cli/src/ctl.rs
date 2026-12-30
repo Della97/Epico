@@ -11,10 +11,10 @@
 
 #[cfg(unix)]
 use std::io::{BufRead, BufReader, IsTerminal, Write};
+use std::net::TcpStream;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use clap::Subcommand;
@@ -247,8 +247,17 @@ pub enum CtlCmd {
     },
     /// Declared intents and their current attainment.
     Intents,
-    /// Submit an action: `set-scaling`, `fuse` or `split`.
+    /// Submit an action: `set-scaling`, `move`, `fuse`, `split` or `hold`.
     Submit {
+        /// Agent role (`logical` or `physical`) enforced against closed grammar.
+        #[arg(long, global = true)]
+        role: Option<String>,
+        /// Client-chosen idempotency key for safe retries.
+        #[arg(long, global = true)]
+        request_id: Option<String>,
+        /// Hint ID(s) that motivated this submission (recorded in control.jsonl).
+        #[arg(long = "hint", global = true)]
+        hints: Vec<String>,
         #[command(subcommand)]
         verb: SubmitVerb,
     },
@@ -267,6 +276,17 @@ pub enum SubmitVerb {
         max: Option<usize>,
         #[arg(long)]
         queue_up: Option<f64>,
+        /// Optional expected per-stage placement version.
+        #[arg(long)]
+        expect_placement_ver: Option<u64>,
+        /// The generation the caller observed in `state`.
+        #[arg(long)]
+        expect_gen: u64,
+    },
+    /// Move a live stage (or fused stage) to another cluster host.
+    Move {
+        stage: String,
+        target_host: String,
         /// The generation the caller observed in `state`.
         #[arg(long)]
         expect_gen: u64,
@@ -287,50 +307,163 @@ pub enum SubmitVerb {
         #[arg(long)]
         expect_gen: u64,
     },
+    /// Explicit no-op step recorded in the control journal.
+    Hold {
+        /// The generation the caller observed in `state`.
+        #[arg(long)]
+        expect_gen: u64,
+    },
 }
 
 /// Exit code for "no run is reachable".
 pub const UNREACHABLE: i32 = 75;
 
 /// Returns the process exit code.
-pub fn run(run_dir: Option<PathBuf>, cmd: Option<CtlCmd>) -> i32 {
+pub fn run(
+    run_dir: Option<PathBuf>,
+    addr: Option<String>,
+    token: Option<String>,
+    cmd: Option<CtlCmd>,
+) -> i32 {
     #[cfg(not(unix))]
     {
-        let _ = (run_dir, cmd);
+        let _ = (run_dir, addr, token, cmd);
         eprintln!("epico ctl: Unix domain sockets are not supported on this platform");
         return 1;
     }
     #[cfg(unix)]
-    run_unix(run_dir, cmd)
+    run_unix(run_dir, addr, token, cmd)
 }
 
 #[cfg(unix)]
-fn run_unix(run_dir: Option<PathBuf>, cmd: Option<CtlCmd>) -> i32 {
+fn build_request(cmd: CtlCmd, token: Option<&str>) -> Value {
+    let mut req = match cmd {
+        CtlCmd::State { view, window_s } => {
+            json!({"cmd": "state", "view": view, "window_s": window_s})
+        }
+        CtlCmd::Intents => json!({"cmd": "intents"}),
+        CtlCmd::Submit {
+            role,
+            request_id,
+            hints,
+            verb,
+        } => {
+            let mut body = match verb {
+                SubmitVerb::SetScaling {
+                    stage,
+                    min,
+                    max,
+                    queue_up,
+                    expect_placement_ver,
+                    expect_gen,
+                } => json!({
+                    "cmd": "submit",
+                    "verb": "set-scaling",
+                    "stage": stage,
+                    "min": min,
+                    "max": max,
+                    "queue_up": queue_up,
+                    "expect_placement_version": expect_placement_ver,
+                    "expect_gen": expect_gen,
+                }),
+                SubmitVerb::Move {
+                    stage,
+                    target_host,
+                    expect_gen,
+                } => json!({
+                    "cmd": "submit",
+                    "verb": "move",
+                    "stage": stage,
+                    "target_host": target_host,
+                    "expect_gen": expect_gen,
+                }),
+                SubmitVerb::Fuse { a, b, expect_gen } => json!({
+                    "cmd": "submit",
+                    "verb": "fuse",
+                    "a": a,
+                    "b": b,
+                    "expect_gen": expect_gen,
+                }),
+                SubmitVerb::Split { fused, expect_gen } => json!({
+                    "cmd": "submit",
+                    "verb": "split",
+                    "fused": fused,
+                    "expect_gen": expect_gen,
+                }),
+                SubmitVerb::Hold { expect_gen } => json!({
+                    "cmd": "submit",
+                    "verb": "hold",
+                    "expect_gen": expect_gen,
+                }),
+            };
+            if let Some(obj) = body.as_object_mut() {
+                if let Some(r) = role {
+                    obj.insert("role".to_owned(), json!(r));
+                }
+                if let Some(rid) = request_id {
+                    obj.insert("request_id".to_owned(), json!(rid));
+                }
+                if !hints.is_empty() {
+                    obj.insert("triggered_by_hints".to_owned(), json!(hints));
+                }
+            }
+            body
+        }
+        CtlCmd::Result { action_id } => json!({"cmd": "result", "action_id": action_id}),
+    };
+    if let Some(tok) = token {
+        if let Some(obj) = req.as_object_mut() {
+            obj.insert("token".to_owned(), json!(tok));
+        }
+    }
+    req
+}
+
+#[cfg(unix)]
+fn run_unix(
+    run_dir: Option<PathBuf>,
+    addr: Option<String>,
+    token: Option<String>,
+    cmd: Option<CtlCmd>,
+) -> i32 {
+    let resolved_addr = addr
+        .or_else(|| std::env::var("EPICO_CONTROL_ADDR").ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let resolved_token = token
+        .or_else(|| std::env::var("EPICO_CONTROL_TOKEN").ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    if let Some(ref tcp_addr) = resolved_addr {
+        let Some(cmd) = cmd else {
+            eprintln!("epico ctl: live TUI watch requires a local --run-dir; pass a subcommand with --addr");
+            return 2;
+        };
+        let request = build_request(cmd, resolved_token.as_deref());
+        return match call_tcp(tcp_addr, &request) {
+            Ok(response) => {
+                println!("{response}");
+                0
+            }
+            Err((code, msg)) => {
+                eprintln!("epico ctl: {msg}");
+                code
+            }
+        };
+    }
+
     let Some(dir) = run_dir
         .or_else(|| std::env::var_os("EPICO_RUN_DIR").map(PathBuf::from))
         .or_else(newest_run_dir)
     else {
-        eprintln!("epico ctl: no run directory (pass --run-dir or set EPICO_RUN_DIR)");
+        eprintln!("epico ctl: no run directory (pass --run-dir, --addr, or set EPICO_RUN_DIR)");
         return UNREACHABLE;
     };
     let Some(cmd) = cmd else {
         return watch(&dir);
     };
-    let request = match cmd {
-        CtlCmd::State { view, window_s } => json!({"cmd": "state", "view": view, "window_s": window_s}),
-        CtlCmd::Intents => json!({"cmd": "intents"}),
-        CtlCmd::Submit { verb: SubmitVerb::SetScaling { stage, min, max, queue_up, expect_gen } } => json!({
-            "cmd": "submit", "verb": "set-scaling", "stage": stage,
-            "min": min, "max": max, "queue_up": queue_up, "expect_gen": expect_gen,
-        }),
-        CtlCmd::Submit { verb: SubmitVerb::Fuse { a, b, expect_gen } } => json!({
-            "cmd": "submit", "verb": "fuse", "a": a, "b": b, "expect_gen": expect_gen,
-        }),
-        CtlCmd::Submit { verb: SubmitVerb::Split { fused, expect_gen } } => json!({
-            "cmd": "submit", "verb": "split", "fused": fused, "expect_gen": expect_gen,
-        }),
-        CtlCmd::Result { action_id } => json!({"cmd": "result", "action_id": action_id}),
-    };
+    let request = build_request(cmd, resolved_token.as_deref());
     match call(&dir, &request) {
         Ok(response) => {
             println!("{response}");
@@ -341,6 +474,27 @@ fn run_unix(run_dir: Option<PathBuf>, cmd: Option<CtlCmd>) -> i32 {
             code
         }
     }
+}
+
+/// One request/response on a TCP control endpoint.
+#[cfg(unix)]
+fn call_tcp(addr: &str, request: &Value) -> Result<Value, (i32, String)> {
+    let mut stream = TcpStream::connect(addr)
+        .map_err(|e| (UNREACHABLE, format!("{addr}: {e}")))?;
+    let _ = stream.set_nodelay(true);
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .and_then(|_| stream.set_write_timeout(Some(Duration::from_secs(10))))
+        .map_err(|e| (1, format!("{addr}: {e}")))?;
+    exchange_rw(&mut stream, request).map_err(|e| {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+        let code = if matches!(e.kind(), UnexpectedEof | ConnectionReset | BrokenPipe) {
+            UNREACHABLE
+        } else {
+            1
+        };
+        (code, format!("{addr}: {e}"))
+    })
 }
 
 /// One request/response on the run's socket. The error carries the exit code.
@@ -655,9 +809,15 @@ fn thousands(x: f64) -> String {
 fn exchange(stream: &mut UnixStream, request: &Value) -> std::io::Result<Value> {
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    exchange_rw(stream, request)
+}
+
+#[cfg(unix)]
+fn exchange_rw<S: std::io::Read + Write>(stream: &mut S, request: &Value) -> std::io::Result<Value> {
     writeln!(stream, "{request}")?;
+    stream.flush()?;
     let mut line = String::new();
-    BufReader::new(&*stream).read_line(&mut line)?;
+    BufReader::new(stream).read_line(&mut line)?;
     if line.is_empty() {
         return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "no response"));
     }

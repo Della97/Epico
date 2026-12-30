@@ -30,6 +30,7 @@ impl FuseImpl {
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct RuntimeOverrides {
+    pub this_host: Option<String>,
     pub source_gen: Option<bool>,
     pub inproc_ingress: Option<bool>,
     pub inproc_edges: Option<bool>,
@@ -47,6 +48,9 @@ pub(crate) struct RuntimeOverrides {
 impl RuntimeOverrides {
     pub(crate) fn from_env() -> Result<Self> {
         let read = |name: &str| std::env::var(name).ok();
+        let this_host = read("EPICO_THIS_HOST")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         let source_gen = read("EPICO_SOURCE_GEN");
         let inproc_ingress = read("EPICO_INPROC_INGRESS");
         let inproc_edges = read("EPICO_INPROC_EDGES");
@@ -82,6 +86,7 @@ impl RuntimeOverrides {
         };
 
         Ok(Self {
+            this_host,
             source_gen: parse_bool_override("EPICO_SOURCE_GEN", source_gen.as_deref())?,
             inproc_ingress: parse_bool_override(
                 "EPICO_INPROC_INGRESS",

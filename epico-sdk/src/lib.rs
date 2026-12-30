@@ -141,6 +141,81 @@ macro_rules! stage {
     };
 }
 
+/// Declare a keyed stateful stage backed by Epico's host-owned `StateManager`.
+///
+/// The host looks up the key's state bytes before invoking the component and
+/// commits the returned bytes atomically after the call succeeds.
+///
+/// Supported signatures:
+/// - `fn name(ev: InType, state: Option<Vec<u8>>) -> (OutType, Option<Vec<u8>>)`
+/// - `fn name(ev: InType, bench: BenchCtx, state: Option<Vec<u8>>) -> (OutType, BenchCtx, Option<Vec<u8>>)`
+#[macro_export]
+macro_rules! stateful_stage {
+    (
+        fn $name:ident (
+            $ev:ident : $in_ty:ident,
+            $state:ident : Option<Vec<u8>>
+        ) -> ( $out_ty:ident, Option<Vec<u8>> ) $body:block
+    ) => {
+        $crate::__stage_common!();
+
+        fn $name($ev: $in_ty, $state: Option<Vec<u8>>) -> ($out_ty, Option<Vec<u8>>) $body
+
+        struct __EpicoStatefulStage;
+
+        impl Guest for __EpicoStatefulStage {
+            fn process_stateful(
+                ev: $in_ty,
+                bench: BenchCtx,
+                state: Option<Vec<u8>>,
+            ) -> ($out_ty, BenchCtx, Option<Vec<u8>>) {
+                let (out, next_state) = $name(ev, state);
+                (out, bench, next_state)
+            }
+        }
+
+        export!(__EpicoStatefulStage);
+    };
+
+    (
+        fn $name:ident (
+            $ev:ident : $in_ty:ident,
+            $bench:ident : BenchCtx,
+            $state:ident : Option<Vec<u8>>
+        ) -> ( $out_ty:ident, BenchCtx, Option<Vec<u8>> ) $body:block
+    ) => {
+        $crate::__stage_common!();
+
+        fn $name(
+            $ev: $in_ty,
+            $bench: BenchCtx,
+            $state: Option<Vec<u8>>,
+        ) -> ($out_ty, BenchCtx, Option<Vec<u8>>) $body
+
+        struct __EpicoStatefulStage;
+
+        impl Guest for __EpicoStatefulStage {
+            fn process_stateful(
+                ev: $in_ty,
+                bench: BenchCtx,
+                state: Option<Vec<u8>>,
+            ) -> ($out_ty, BenchCtx, Option<Vec<u8>>) {
+                $name(ev, bench, state)
+            }
+        }
+
+        export!(__EpicoStatefulStage);
+    };
+
+    ($($invalid:tt)*) => {
+        compile_error!(concat!(
+            "unsupported epico stateful_stage! signature; expected: ",
+            "fn name(ev: Input, state: Option<Vec<u8>>) -> (Output, Option<Vec<u8>>) or ",
+            "fn name(ev: Input, bench: BenchCtx, state: Option<Vec<u8>>) -> (Output, BenchCtx, Option<Vec<u8>>)"
+        ));
+    };
+}
+
 /// Internal helper: calls wit-bindgen and hoists types into scope.
 ///
 /// Uses wildcard imports from both the exports and types namespaces so

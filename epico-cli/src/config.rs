@@ -163,7 +163,9 @@ pub struct PipelineSpec {
     pub intents: Option<epico_engine::spec::IntentsSpec>,
 }
 
-pub use epico_engine::spec::{ControllerSpec as RawController, IntentsSpec as RawIntents};
+pub use epico_engine::spec::{
+    ControllerSpec as RawController, IntentsSpec as RawIntents, StageStateSpec,
+};
 
 /// One scheduled topology morph. Exactly one action per entry.
 #[derive(Debug, Clone)]
@@ -241,6 +243,7 @@ pub struct StageSpec {
     /// populated by the time anyone downstream sees a StageSpec.
     pub placement: String,
     pub deps: BTreeMap<String, serde_yaml::Value>,
+    pub state: Option<StageStateSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -393,6 +396,9 @@ struct NewStage {
     /// Extra Cargo deps. See `StageSpec::deps`. Default = empty.
     #[serde(default)]
     deps: BTreeMap<String, serde_yaml::Value>,
+    /// Optional keyed host-owned state contract (M3/M4).
+    #[serde(default)]
+    state: Option<StageStateSpec>,
 }
 
 fn default_type() -> String {
@@ -599,6 +605,9 @@ pub fn validate_effective(spec: &PipelineSpec) -> Result<()> {
     match spec.edge_impl.as_str() {
         "zmq" | "mpmc" | "spsc" => {}
         other => bail!("deploy.edge_impl {:?} is invalid; expected `zmq`, `mpmc`, or `spsc`", other),
+    }
+    if spec.edge_impl == "zmq" && spec.stages.iter().any(|s| s.state.is_some()) {
+        bail!("stateful stages require in-process edges (`edge_impl: mpmc` or `spsc`); `zmq` is not supported");
     }
 
     for (type_name, typedef) in &spec.types {
@@ -819,6 +828,29 @@ fn from_new_format(raw: NewFormat, yaml_dir: &Path) -> Result<PipelineSpec> {
                 None => default_placement.clone(),
             };
 
+            if let Some(st) = &s.state {
+                if st.key_field.trim().is_empty() {
+                    bail!("stage {}: state.key_field must not be empty", s.name);
+                }
+                if st.shards == 0 {
+                    bail!("stage {}: state.shards must be greater than zero", s.name);
+                }
+                if st.shards < scaling.max_replicas {
+                    bail!(
+                        "stage {}: state.shards ({}) must be >= scaling.max ({})",
+                        s.name,
+                        st.shards,
+                        scaling.max_replicas
+                    );
+                }
+                if st.max_keys == 0 || st.max_bytes == 0 || st.max_entry_bytes == 0 {
+                    bail!(
+                        "stage {}: state max_keys, max_bytes, and max_entry_bytes must be > 0",
+                        s.name
+                    );
+                }
+            }
+
             Ok(StageSpec {
                 name: s.name,
                 input_type: s.input_type,
@@ -827,6 +859,7 @@ fn from_new_format(raw: NewFormat, yaml_dir: &Path) -> Result<PipelineSpec> {
                 scaling,
                 placement,
                 deps: s.deps,
+                state: s.state,
             })
         })
         .collect();
@@ -929,11 +962,34 @@ fn from_new_format(raw: NewFormat, yaml_dir: &Path) -> Result<PipelineSpec> {
             bail!("fusible {a} -> {b}: in-degree({b}) = {in_deg}, not 1 — \
                    contracting across a fan-in would change semantics");
         }
-        let pa = &stage_by_name[a.as_str()].placement;
-        let pb = &stage_by_name[b.as_str()].placement;
-        if pa != pb {
-            bail!("fusible {a} -> {b}: {a} is placed on {pa:?} but {b} on {pb:?}; \
-                   host-level fusion is intra-process by definition");
+        let sa = stage_by_name[a.as_str()];
+        let sb = stage_by_name[b.as_str()];
+        let fused_max = sa.scaling.max_replicas + sb.scaling.max_replicas;
+        match (&sa.state, &sb.state) {
+            (Some(sta), Some(stb)) => {
+                if sta.key_field != stb.key_field || sta.shards != stb.shards {
+                    bail!(
+                        "fusible {a} -> {b}: stateful halves must share key_field and shards \
+                         ({}:{} vs {}:{})",
+                        sta.key_field, sta.shards, stb.key_field, stb.shards
+                    );
+                }
+                if sta.shards < fused_max {
+                    bail!(
+                        "fusible {a} -> {b}: state.shards ({}) must be >= fused max ({fused_max})",
+                        sta.shards
+                    );
+                }
+            }
+            (Some(st), None) | (None, Some(st)) => {
+                if st.shards < fused_max {
+                    bail!(
+                        "fusible {a} -> {b}: state.shards ({}) must be >= fused max ({fused_max})",
+                        st.shards
+                    );
+                }
+            }
+            (None, None) => {}
         }
         fusible.push((a, b));
     }
