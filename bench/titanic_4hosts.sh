@@ -36,10 +36,8 @@ if [ "$#" -gt 0 ]; then
 fi
 
 EPICO_BIN="./target/release/epico"
-if [ ! -x "$EPICO_BIN" ]; then
-  echo "==> Building release epico CLI..."
-  cargo build --release -p epico-cli
-fi
+echo "==> Ensuring release epico CLI is up to date..."
+cargo build --release -p epico-cli
 
 # Generate dataset for fuse-split if running default config and data_90k is missing.
 if [[ "$CONFIG" == *"fuse-split/pipeline_titanic_mpmc32.yaml" ]] && [ ! -f "examples/fuse-split/data_90k/rates.csv" ]; then
@@ -49,7 +47,7 @@ if [[ "$CONFIG" == *"fuse-split/pipeline_titanic_mpmc32.yaml" ]] && [ ! -f "exam
   fi
 fi
 
-PIN_MAP="host1=0,8,16,24,32,40,48,56@0;host2=4,12,20,28,36,44,52,60@2;host3=1,9,17,25,33,41,49,57@4;host4=5,13,21,29,37,45,53,61@6;agents=7,15,23,31,39,47,55,63@7"
+PIN_MAP="host1=0,8,16,24,32,40,48,56;host2=4,12,20,28,36,44,52,60;host3=1,9,17,25,33,41,49,57;host4=5,13,21,29,37,45,53,61;agents=7,15,23,31,39,47,55,63"
 DEFAULT_PLACEMENTS="ingest=host1,parse=host2,calibrate=host3,seal=host4,sink=host1"
 
 # Allow caller to override placements via extra args; otherwise apply 4-host spread.

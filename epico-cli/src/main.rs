@@ -1063,7 +1063,8 @@ fn cmd_cluster(
         std::fs::create_dir_all(&w_dir)?;
         let w_ready = w_dir.join(".ready");
         let w_rpc_file = w_dir.join("worker.rpc");
-        let w_log = std::fs::File::create(w_dir.join("worker.log"))?;
+        let w_log_path = w_dir.join("worker.log");
+        let w_log = std::fs::File::create(&w_log_path)?;
         let w_log_err = w_log.try_clone()?;
 
         let w_pin = pin_map.get(wh);
@@ -1100,12 +1101,31 @@ fn cmd_cluster(
                     }
                 }
             }
+            if let Some((_, ref mut cur_child)) = worker_children.last_mut() {
+                if let Ok(Some(status)) = cur_child.try_wait() {
+                    dump_run_log_tail(&w_log_path, 40);
+                    dump_run_log_tail(&w_dir.join("master.jsonl"), 20);
+                    for (_, mut c) in worker_children {
+                        let _ = c.kill();
+                        let _ = c.wait();
+                    }
+                    bail!(
+                        "cluster worker {wh:?} exited early ({status}); see {}",
+                        w_log_path.display()
+                    );
+                }
+            }
             if t0.elapsed() > Duration::from_secs(15) {
+                dump_run_log_tail(&w_log_path, 40);
+                dump_run_log_tail(&w_dir.join("master.jsonl"), 20);
                 for (_, mut c) in worker_children {
                     let _ = c.kill();
                     let _ = c.wait();
                 }
-                bail!("cluster worker {wh:?} did not publish worker.rpc within 15 s");
+                bail!(
+                    "cluster worker {wh:?} did not publish worker.rpc within 15 s; see {}",
+                    w_log_path.display()
+                );
             }
             std::thread::sleep(Duration::from_millis(25));
         };

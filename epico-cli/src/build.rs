@@ -330,6 +330,25 @@ fn command_exists(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn numa_node_has_memory(node: u32) -> bool {
+    let path = format!("/sys/devices/system/node/node{node}/meminfo");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    // Match e.g. `Node 2 MemTotal:       0 kB`
+    for line in text.lines() {
+        if let Some((_, rest)) = line.split_once("MemTotal:") {
+            let kb: u64 = rest
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            return kb > 0;
+        }
+    }
+    false
+}
+
 /// Build a `Command` optionally wrapped in `numactl` or `taskset -c` on Linux.
 /// Both `numactl` and `taskset` `execvp` directly into `program`, preserving PID
 /// and process-group leadership.
@@ -344,14 +363,21 @@ pub fn pinned_command(program: &Path, pin: Option<&PinSpec>) -> Command {
         );
         return Command::new(program);
     }
-    if let Some(node) = spec.mem_node {
-        if command_exists("numactl") {
-            let mut cmd = Command::new("numactl");
-            cmd.arg(format!("--physcpubind={}", spec.cores))
-                .arg(format!("--membind={node}"))
-                .arg(program);
-            return cmd;
+    if command_exists("numactl") {
+        let mut cmd = Command::new("numactl");
+        cmd.arg(format!("--physcpubind={}", spec.cores));
+        match spec.mem_node {
+            Some(node) if numa_node_has_memory(node) => {
+                cmd.arg(format!("--preferred={node}"));
+            }
+            _ => {
+                // Memoryless EPYC die or no explicit node: allocate from the
+                // nearest populated memory controller on the pinned socket.
+                cmd.arg("--localalloc");
+            }
         }
+        cmd.arg(program);
+        return cmd;
     }
     if command_exists("taskset") {
         let mut cmd = Command::new("taskset");
