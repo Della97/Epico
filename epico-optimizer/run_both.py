@@ -50,7 +50,7 @@ def main(argv: list[str] | None = None) -> int:
 
     log_cmd = [
         sys.executable,
-        str(HERE / "logical_agent.py"),
+        str(HERE / "logical-agent" / "logical_agent.py"),
         *shared,
         "--hint-bus",
         args.hint_bus,
@@ -61,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
     ]
     phy_cmd = [
         sys.executable,
-        str(HERE / "physical_agent.py"),
+        str(HERE / "physical-agent" / "physical_agent.py"),
         *shared,
         "--hint-bus",
         args.hint_bus,

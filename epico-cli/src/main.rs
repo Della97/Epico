@@ -116,7 +116,7 @@ enum Commands {
         /// TCP Control API bind address on the Coordinator.
         #[arg(long, default_value = "127.0.0.1:0")]
         control_tcp: String,
-        /// Automatically launch detached Logical + Physical Agents (`dual/run_both.py`).
+        /// Automatically launch detached Logical + Physical Agents (`epico-optimizer/run_both.py`).
         #[arg(long)]
         with_agents: bool,
         /// Optional per-host max replica slots (`node-1:8,node-2:8`) for Physical Agent.
@@ -173,9 +173,9 @@ enum Commands {
         #[command(subcommand)]
         cmd: Option<ctl::CtlCmd>,
     },
-    /// Run the detached optimizer (`epico-optimizer/optimizer.py`) against a live pipeline.
+    /// Run the detached dual agents (`epico-optimizer/run_both.py`) against a live pipeline.
     Optimizer {
-        /// Arguments forwarded directly to `epico-optimizer/optimizer.py`.
+        /// Arguments forwarded directly to `epico-optimizer/run_both.py`.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -241,14 +241,14 @@ fn main() -> Result<()> {
 
 fn cmd_optimizer(args: &[String]) -> i32 {
     let candidates = [
-        PathBuf::from("epico-optimizer/optimizer.py"),
+        PathBuf::from("epico-optimizer/run_both.py"),
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
-            .map(|p| p.join("epico-optimizer/optimizer.py"))
-            .unwrap_or_else(|| PathBuf::from("epico-optimizer/optimizer.py")),
+            .map(|p| p.join("epico-optimizer/run_both.py"))
+            .unwrap_or_else(|| PathBuf::from("epico-optimizer/run_both.py")),
     ];
     let Some(script) = candidates.into_iter().find(|p| p.is_file()) else {
-        eprintln!("epico optimizer: could not find epico-optimizer/optimizer.py");
+        eprintln!("epico optimizer: could not find epico-optimizer/run_both.py");
         return 1;
     };
     match std::process::Command::new("python3")
@@ -1148,7 +1148,7 @@ fn cmd_cluster(
     // 3. Optionally spawn detached Logical + Physical Agents once `control.tcp` appears.
     let mut dual_agents_child: Option<std::process::Child> = None;
     if with_agents {
-        let dual_script = root.join("epico-optimizer/dual/run_both.py");
+        let dual_script = root.join("epico-optimizer/run_both.py");
         if !dual_script.is_file() {
             for (_, mut c) in worker_children {
                 let _ = c.kill();
@@ -1184,7 +1184,7 @@ fn cmd_cluster(
             let alog_err = alog.try_clone()?;
             acmd.stdout(alog).stderr(alog_err);
         }
-        dual_agents_child = Some(acmd.spawn().context("spawning dual/run_both.py")?);
+        dual_agents_child = Some(acmd.spawn().context("spawning epico-optimizer/run_both.py")?);
     }
 
     let live_ui = {

@@ -19,11 +19,11 @@ PARENT = HERE.parent
 if str(PARENT) not in sys.path:
     sys.path.insert(0, str(PARENT))
 
-from dual.agent_log import AgentLogger  # noqa: E402
-from dual.control_client import ControlError, RoleControlClient, UnreachableError  # noqa: E402
-from dual.hints import HintBus, build_hint_bus  # noqa: E402
-from dual.history import CooldownTracker, RollingHistory  # noqa: E402
-from dual.schemas import (  # noqa: E402
+from common.agent_log import AgentLogger  # noqa: E402
+from common.control_client import ControlError, RoleControlClient, UnreachableError  # noqa: E402
+from common.hints import HintBus, build_hint_bus  # noqa: E402
+from common.history import CooldownTracker, RollingHistory  # noqa: E402
+from common.schemas import (  # noqa: E402
     ROLE_LOGICAL,
     Hint,
     LogicalAction,
