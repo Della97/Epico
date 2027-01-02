@@ -73,6 +73,7 @@ echo "==> Launching 4-host NUMA-pinned Epico cluster on titanic"
 echo "    config:    $CONFIG"
 echo "    host-cap:  ${HOST_CAP} live replicas/host"
 echo "    pin-map:   $PIN_MAP"
+echo "    physical:  mode=${EPICO_PHYSICAL_MODE:-rule} thinking=${EPICO_PHYSICAL_LLM_THINKING:-off} llm_url=${EPICO_PHYSICAL_LLM_URL:-http://127.0.0.1:8080/v1}"
 
 exec "$EPICO_BIN" cluster \
   --config "$CONFIG" \

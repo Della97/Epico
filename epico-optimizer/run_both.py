@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import signal
 import subprocess
 import sys
@@ -27,6 +28,21 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--physical-fast-tick", type=float, default=1.0)
     p.add_argument("--physical-slow-tick", type=float, default=3.0)
     p.add_argument("--logical-mode", default="rule", choices=("rule", "llm", "replay"))
+    p.add_argument(
+        "--physical-mode",
+        default=os.environ.get("EPICO_PHYSICAL_MODE", "rule"),
+        choices=("rule", "llm"),
+    )
+    p.add_argument("--physical-llm-url", default=os.environ.get("EPICO_PHYSICAL_LLM_URL"))
+    p.add_argument("--physical-llm-model", default=os.environ.get("EPICO_PHYSICAL_LLM_MODEL"))
+    p.add_argument(
+        "--physical-llm-thinking",
+        default=os.environ.get("EPICO_PHYSICAL_LLM_THINKING"),
+        choices=("on", "off"),
+    )
+    p.add_argument("--physical-llm-timeout", type=float, default=None)
+    p.add_argument("--physical-llm-max-tokens", type=int, default=None)
+    p.add_argument("--physical-llm-fallback", action="store_true")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--verbose-holds", action="store_true")
     return p
@@ -69,7 +85,21 @@ def main(argv: list[str] | None = None) -> int:
         str(args.physical_fast_tick),
         "--slow-tick",
         str(args.physical_slow_tick),
+        "--mode",
+        args.physical_mode,
     ]
+    if args.physical_llm_url:
+        phy_cmd += ["--llm-url", args.physical_llm_url]
+    if args.physical_llm_model:
+        phy_cmd += ["--llm-model", args.physical_llm_model]
+    if args.physical_llm_thinking:
+        phy_cmd += ["--llm-thinking", args.physical_llm_thinking]
+    if args.physical_llm_timeout is not None:
+        phy_cmd += ["--llm-timeout", str(args.physical_llm_timeout)]
+    if args.physical_llm_max_tokens is not None:
+        phy_cmd += ["--llm-max-tokens", str(args.physical_llm_max_tokens)]
+    if args.physical_llm_fallback:
+        phy_cmd.append("--llm-fallback")
     if args.host_caps:
         phy_cmd += ["--host-caps", args.host_caps]
     if args.hint_bus == "udp":
